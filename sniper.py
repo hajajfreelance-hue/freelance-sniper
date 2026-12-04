@@ -59,6 +59,7 @@ EXCLUDED_MODEL_SUBSTRINGS = (
     "computer-use",
     "learnlm",
     "vision",
+    "image",
     "bisociative",
 )
 
@@ -287,8 +288,15 @@ def call_gemini_json(client: genai.Client, models: list, tier_label: str, prompt
                     DEAD_MODELS.add(model_name)
                     break
                 if "429" in err or "resource_exhausted" in err or "quota" in err:
-                    print(f"[GEMINI] 429/Quota on {model_name} -> DEAD_MODELS immediately.")
-                    DEAD_MODELS.add(model_name)
+                    # Quota/rate limits are transient account/model conditions, not proof
+                    # that the model is invalid. Retry once, then fall back without
+                    # poisoning the in-memory model list.
+                    if attempt == 0 and has_time_budget(25.0):
+                        wait_s = 2
+                        print(f"[GEMINI] 429/Quota on {model_name}; retrying once in {wait_s}s...")
+                        time.sleep(wait_s)
+                        continue
+                    print(f"[GEMINI] 429/Quota persists on {model_name}; falling back without marking model dead.")
                     break
                 if "503" in err or "unavailable" in err or "overloaded" in err:
                     if attempt < 2:
@@ -974,12 +982,80 @@ def send_discord_alert(job: dict, score_info: dict, content_pack: dict) -> bool:
     }
 
     sent = post_discord(webhook, {"embeds": [embed]})
-    if sent:
-        for msg in followups:
-            post_discord(webhook, {"content": msg[:1950]})
+    if not sent:
+        return False
+
+    # A complete alert includes every follow-up chunk. If a chunk fails, keep the
+    # job eligible for a later retry rather than recording it as fully delivered.
+    followups_ok = True
+    for msg in followups:
+        if not post_discord(webhook, {"content": msg[:1950]}):
+            followups_ok = False
+
+    if followups_ok:
         channel_lbl = "GOLD" if is_gold else "NORMAL"
         print(f"[DISCORD] Sent {job['id']} (tier={job['priority_tier']}, score={score}) -> {channel_lbl}.")
-    return sent
+    else:
+        print(f"[DISCORD] Incomplete alert for {job['id']}; at least one follow-up chunk failed.")
+    return followups_ok
+
+
+def process_candidates(client, heavy_models: list, candidates: list, scores: dict, rejected_ids: list):
+    """Process candidates and return only IDs that were conclusively handled.
+
+    A candidate is completed when it was deliberately rejected by a valid score,
+    or when its complete Discord alert was delivered. Temporary failures remain
+    unseen so the next scheduled run can retry them.
+    """
+    completed_ids = list(rejected_ids)
+    alerts_sent = 0
+
+    for job in candidates:
+        if not has_time_budget(30.0):
+            break
+
+        job_id = job["id"]
+        info = scores.get(job_id)
+        if not info:
+            if TEST_MODE:
+                info = {
+                    "score": 7,
+                    "language": job.get("lang", "en"),
+                    "reason": "معاينة تجريبية",
+                    "model": "test",
+                }
+            else:
+                print(f"[EVAL] No valid score for {job_id}; leaving it eligible for retry.")
+                continue
+
+        score = info["score"]
+        print(
+            f"[EVAL] {job_id} | Tier {job['priority_tier']} | "
+            f"{job['platform']} | Score={score}/10 | {job['title'][:60]}"
+        )
+
+        should_send = (score >= MIN_SCORE_TO_SEND) or TEST_MODE
+        if not should_send:
+            # A valid score below the threshold is a deliberate terminal rejection.
+            completed_ids.append(job_id)
+            continue
+
+        if alerts_sent >= MAX_ALERTS_PER_RUN:
+            print(f"[GUARD] Reached MAX_ALERTS_PER_RUN ({MAX_ALERTS_PER_RUN}); leaving remaining jobs unseen.")
+            break
+
+        content_pack = generate_proposal_and_plan(client, heavy_models, job, info)
+        if not content_pack:
+            print(f"[WRITER] Failed generating proposal/solver prompt for {job_id}; leaving it eligible for retry.")
+            continue
+
+        if send_discord_alert(job, info, content_pack):
+            alerts_sent += 1
+            completed_ids.append(job_id)
+        else:
+            print(f"[DISCORD] Delivery failed for {job_id}; leaving it eligible for retry.")
+
+    return completed_ids, alerts_sent
 
 
 # ==============================================================================
@@ -1035,43 +1111,18 @@ def main():
     scores = batch_score_jobs(client, light_models, candidates)
     print(f"[SCORING] Scored {len(scores)}/{len(candidates)} jobs in 1 batch call.")
 
-    alerts_sent = 0
-    processed_ids = list(rejected_ids)
-
-    for job in candidates:
-        processed_ids.append(job["id"])
-        if not has_time_budget(30.0):
-            break
-
-        info = scores.get(job["id"])
-        if not info:
-            if TEST_MODE:
-                info = {"score": 7, "language": job.get("lang", "en"), "reason": "معاينة تجريبية", "model": "test"}
-            else:
-                continue
-
-        sc = info["score"]
-        print(f"[EVAL] {job['id']} | Tier {job['priority_tier']} | {job['platform']} | Score={sc}/10 | {job['title'][:60]}")
-
-        should_send = (sc >= MIN_SCORE_TO_SEND) or TEST_MODE
-        if not should_send:
-            continue
-        if alerts_sent >= MAX_ALERTS_PER_RUN:
-            print(f"[GUARD] Reached MAX_ALERTS_PER_RUN ({MAX_ALERTS_PER_RUN}).")
-            break
-
-        content_pack = generate_proposal_and_plan(client, heavy_models, job, info)
-        if not content_pack:
-            print(f"[WRITER] Failed generating proposal/solver prompt for {job['id']}.")
-            continue
-
-        if send_discord_alert(job, info, content_pack):
-            alerts_sent += 1
+    completed_ids, alerts_sent = process_candidates(
+        client=client,
+        heavy_models=heavy_models,
+        candidates=candidates,
+        scores=scores,
+        rejected_ids=rejected_ids,
+    )
 
     if TEST_MODE:
         print("[TEST_MODE] Completed safely without modifying seen_jobs.json.")
     else:
-        seen_list.extend(processed_ids)
+        seen_list.extend(completed_ids)
         save_seen_ids(seen_list)
 
     elapsed = time.monotonic() - START_MONO
