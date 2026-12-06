@@ -54,9 +54,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [[ -n $(git status --porcelain seen_jobs.json) ]]; then
-            git add seen_jobs.json
-            git commit -m "chore: update seen_jobs.json [skip ci]"
+          if [[ -n $(git status --porcelain seen_jobs.json gemini_usage.json) ]]; then
+            git add seen_jobs.json gemini_usage.json
+            git commit -m "chore: persist Sniper state [skip ci]"
             git push
           else
             echo "No changes to seen_jobs.json"
