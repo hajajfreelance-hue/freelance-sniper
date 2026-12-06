@@ -1134,7 +1134,7 @@ def main():
     seen_set = set(seen_list)
     print(f"[STATE] Loaded {len(seen_set)} seen IDs.")
 
-    # Poll all 7 free sources (isolated per-source error handling)
+    # Poll all 8 free sources (isolated per-source error handling)
     all_jobs = []
     all_jobs.extend(fetch_mostaql_jobs())
     all_jobs.extend(fetch_khamsat_requests())
@@ -1144,7 +1144,7 @@ def main():
     all_jobs.extend(fetch_remoteok_jobs())
     all_jobs.extend(fetch_wwr_jobs())
     all_jobs.extend(fetch_himalayas_contract_jobs())
-    print(f"[FETCH] Total raw listings collected from 7 free sources: {len(all_jobs)}")
+    print(f"[FETCH] Total raw listings collected from 8 free sources: {len(all_jobs)}")
 
     candidates, rejected_ids = prefilter_jobs(all_jobs, seen_set)
     print(f"[FILTER] Candidates ready for Gemini: {len(candidates)} | Rejected locally: {len(rejected_ids)}")
