@@ -820,9 +820,12 @@ def prefilter_jobs(jobs: list, seen_set: set) -> tuple:
     candidates = []
     rejected_ids = []
     project_board_markers = ("mostaql", "khamsat", "nafezly", "reddit")
+    # Keep this local gate permissive; Gemini remains the strict eligibility authority.
+    # Phrase-only matching was dropping legitimate contract listings.
     project_terms = ("freelance", "freelancer", "project-based", "project based",
                      "fixed-price", "fixed price", "one-off", "one off", "gig",
-                     "small project", "single project", "contract work")
+                     "small project", "single project", "contract", "contractor",
+                     "temporary", "part-time", "part time", "short-term", "short term")
     for job in jobs:
         jid = job["id"]
         if not TEST_MODE and jid in seen_set:
