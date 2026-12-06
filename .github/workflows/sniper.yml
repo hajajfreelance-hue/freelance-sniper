@@ -2,10 +2,8 @@ name: AI Freelance Sniper
 
 on:
   schedule:
-    # بتوقيت عمّان (UTC+3): 08:07–09:52 صباحاً و 20:07–00:52 مساءً (كل 15 دقيقة على :07,:22,:37,:52)
-    - cron: '7,22,37,52 5,6,17,18,19,20,21 * * *'
-    # نبضة منتصف الدوام: 13:37 ظهراً بتوقيت عمّان (بعيداً عن الشورتس :17 والوظائف :43 والكليبات :15)
-    - cron: '37 10 * * *'
+    # Poll all sources every 15 minutes, avoiding exact hour boundaries.
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
       test_mode:
