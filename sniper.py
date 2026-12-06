@@ -626,6 +626,51 @@ def fetch_remoteok_jobs() -> list:
     return jobs
 
 
+
+def fetch_himalayas_contract_jobs() -> list:
+    """Tier 3: Free public RSS; keep only clearly contract/freelance/part-time roles."""
+    print("[TIER 3] Fetching Himalayas public RSS (contract/freelance filter)...")
+    url = "https://himalayas.app/jobs/rss"
+    headers = {"User-Agent": "AI-Freelance-Sniper/1.0 (public RSS monitor)"}
+    contract_terms = ("freelance", "contract", "contractor", "part-time", "part time", "project-based")
+    found = {}
+    try:
+        resp = requests.get(url, headers=headers, timeout=15)
+        if resp.status_code != 200:
+            print(f"[TIER 3] Himalayas RSS HTTP {resp.status_code}; skipping.")
+            return []
+        parsed = feedparser.parse(resp.content)
+        for entry in parsed.entries[:100]:
+            title = (entry.get("title") or "").strip()
+            summary = clean_html_text(entry.get("summary") or entry.get("content", [{}])[0].get("value", ""))
+            blob = f"{title} {summary}".lower()
+            if not any(term in blob for term in contract_terms):
+                continue
+            if not any(k in blob for k in REMOTE_CONTRACT_KEYWORDS):
+                continue
+            link = (entry.get("link") or entry.get("id") or "").strip()
+            if not link:
+                continue
+            raw_id = entry.get("id") or link
+            jid = f"him_{short_hash(raw_id)}"
+            found[jid] = {
+                "id": jid,
+                "platform": "Himalayas (contract/freelance RSS)",
+                "priority_tier": 3,
+                "title": title,
+                "url": link,
+                "description": (summary or title)[:2200],
+                "budget": "Remote contract (budget not listed)",
+                "lang": "en",
+            }
+    except Exception as exc:
+        print(f"[TIER 3] Himalayas RSS warning: {exc}")
+    jobs = list(found.values())
+    print(f"[TIER 3] Himalayas collected {len(jobs)} contract-like listings.")
+    return jobs
+
+
+
 def fetch_wwr_jobs() -> list:
     """Tier 3: Fetch We Work Remotely Programming & Data RSS feeds."""
     print("[TIER 3] Fetching We Work Remotely RSS (Programming & Data)...")
@@ -1022,6 +1067,7 @@ def main():
     all_jobs.extend(fetch_hn_jobs())
     all_jobs.extend(fetch_remoteok_jobs())
     all_jobs.extend(fetch_wwr_jobs())
+    all_jobs.extend(fetch_himalayas_contract_jobs())
     print(f"[FETCH] Total raw listings collected from 7 free sources: {len(all_jobs)}")
 
     candidates, rejected_ids = prefilter_jobs(all_jobs, seen_set)
