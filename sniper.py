@@ -957,6 +957,41 @@ def send_discord_alert(job: dict, score_info: dict, content_pack: dict) -> bool:
 
 
 
+def process_candidates(client, heavy_models: list, candidates: list, scores: dict, rejected_ids: list):
+    """Only persist candidates conclusively rejected or completely delivered."""
+    completed_ids = list(rejected_ids)
+    alerts_sent = 0
+    for job in candidates:
+        if not has_time_budget(30.0):
+            break
+        job_id = job["id"]
+        info = scores.get(job_id)
+        if not info:
+            if TEST_MODE:
+                info = {"score": 7, "language": job.get("lang", "en"),
+                        "reason": "معاينة تجريبية", "model": "test"}
+            else:
+                print(f"[EVAL] No valid score for {job_id}; keeping it eligible for retry.")
+                continue
+        score = info["score"]
+        if score < MIN_SCORE_TO_SEND and not TEST_MODE:
+            completed_ids.append(job_id)
+            continue
+        if alerts_sent >= MAX_ALERTS_PER_RUN:
+            print(f"[GUARD] Alert cap ({MAX_ALERTS_PER_RUN}); remaining jobs stay eligible.")
+            break
+        pack = generate_proposal_and_plan(client, heavy_models, job, info)
+        if not pack:
+            print(f"[WRITER] Failed for {job_id}; keeping it eligible for retry.")
+            continue
+        if send_discord_alert(job, info, pack):
+            alerts_sent += 1
+            completed_ids.append(job_id)
+        else:
+            print(f"[DISCORD] Incomplete delivery for {job_id}; keeping it eligible for retry.")
+    return completed_ids, alerts_sent
+
+
 # ==============================================================================
 # 10. Main Orchestrator
 # ==============================================================================
@@ -1010,38 +1045,9 @@ def main():
     scores = batch_score_jobs(client, light_models, candidates)
     print(f"[SCORING] Scored {len(scores)}/{len(candidates)} jobs in 1 batch call.")
 
-    alerts_sent = 0
-    processed_ids = list(rejected_ids)
-
-    for job in candidates:
-        processed_ids.append(job["id"])
-        if not has_time_budget(30.0):
-            break
-
-        info = scores.get(job["id"])
-        if not info:
-            if TEST_MODE:
-                info = {"score": 7, "language": job.get("lang", "en"), "reason": "معاينة تجريبية", "model": "test"}
-            else:
-                continue
-
-        sc = info["score"]
-        print(f"[EVAL] {job['id']} | Tier {job['priority_tier']} | {job['platform']} | Score={sc}/10 | {job['title'][:60]}")
-
-        should_send = (sc >= MIN_SCORE_TO_SEND) or TEST_MODE
-        if not should_send:
-            continue
-        if alerts_sent >= MAX_ALERTS_PER_RUN:
-            print(f"[GUARD] Reached MAX_ALERTS_PER_RUN ({MAX_ALERTS_PER_RUN}).")
-            break
-
-        content_pack = generate_proposal_and_plan(client, heavy_models, job, info)
-        if not content_pack:
-            print(f"[WRITER] Failed generating proposal/solver prompt for {job['id']}.")
-            continue
-
-        if send_discord_alert(job, info, content_pack):
-            alerts_sent += 1
+    processed_ids, alerts_sent = process_candidates(
+        client, heavy_models, candidates, scores, rejected_ids
+    )
 
     if TEST_MODE:
         print("[TEST_MODE] Completed safely without modifying seen_jobs.json.")
