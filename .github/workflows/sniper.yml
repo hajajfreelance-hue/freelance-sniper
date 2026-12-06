@@ -49,15 +49,28 @@ jobs:
           INPUT_TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
         run: python sniper.py
 
-      - name: Commit updated seen_jobs.json (Live Runs Only)
-        if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.test_mode != 'true' }}
+      - name: Persist Gemini usage and live seen-job state
+        env:
+          INPUT_TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [[ -n $(git status --porcelain seen_jobs.json gemini_usage.json) ]]; then
-            git add seen_jobs.json gemini_usage.json
+
+          # Always persist Gemini calls, including manual TEST_MODE runs.
+          if [[ -f gemini_usage.json ]]; then
+            git add gemini_usage.json
+          fi
+
+          # Only live runs persist seen job IDs; test runs must not consume leads.
+          if [[ "$GITHUB_EVENT_NAME" != "workflow_dispatch" || "$INPUT_TEST_MODE" != "true" ]]; then
+            if [[ -f seen_jobs.json ]]; then
+              git add seen_jobs.json
+            fi
+          fi
+
+          if ! git diff --cached --quiet; then
             git commit -m "chore: persist Sniper state [skip ci]"
             git push
           else
-            echo "No changes to seen_jobs.json"
+            echo "No state changes to persist"
           fi
