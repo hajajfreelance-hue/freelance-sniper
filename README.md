@@ -18,7 +18,7 @@ Mostaql, Khamsat, Nafezly, Reddit project communities, Hacker News, RemoteOK, We
 
 ## Schedule
 
-GitHub Actions polls every 15 minutes throughout the day. This is polling, not instant notifications; source refresh rates and GitHub schedule delays affect discovery time.
+GitHub Actions wakes every 15 minutes throughout the day. Sources are polled at different intervals: Mostaql/Khamsat/Nafezly every 15 minutes, Reddit every 30 minutes, Hacker News/RemoteOK/We Work Remotely hourly, and Himalayas daily. This is polling, not instant notifications; source refresh rates and GitHub schedule delays affect discovery time.
 
 ## Required GitHub Actions secrets
 
