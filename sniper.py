@@ -5,10 +5,13 @@ if hasattr(sys.stdout, "reconfigure"):
 
 import hashlib
 import html
+import io
 import json
 import os
 import re
 import time
+import ast
+import zipfile
 from datetime import datetime, timezone
 
 import feedparser
@@ -24,14 +27,14 @@ START_MONO = time.monotonic()
 MAX_RUNTIME_SECONDS = 480
 MAX_BATCH_SIZE = 10
 MAX_ALERTS_PER_RUN = 2
-MAX_GEMINI_CALLS_PER_RUN = 3
+MAX_GEMINI_CALLS_PER_RUN = 5
 MAX_GEMINI_CALLS_PER_DAY = 20
 GEMINI_USAGE_FILE = "gemini_usage.json"
 GEMINI_CALLS_THIS_RUN = 0
 GEMINI_CALLS_TODAY = 0
 GEMINI_USAGE_DATE = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 MAX_SEEN_CAP = 1500
-MIN_SCORE_TO_SEND = 7
+MIN_SCORE_TO_SEND = 10
 GOLD_SCORE_THRESHOLD = 9
 SEEN_FILE = "seen_jobs.json"
 
@@ -103,6 +106,9 @@ EXCLUDE_KEYWORDS = [
     "تصميم شعار", "مونتاج فيديو", "تعليق صوتي", "فوتوشوب", "حضور ميداني",
     "عمل مكتبي حضوري", "توصيل طلبات", "مبيعات ميدانية", "تصميم معماري",
     "ديكور داخلي", "مكالمات مبيعات",
+    "full-time", "full time", "permanent position", "permanent role",
+    "employee position", "employment opportunity", "annual salary",
+    "monthly salary", "career opportunity", "staff position",
 ]
 
 
@@ -762,98 +768,81 @@ def fetch_wwr_jobs() -> list:
 def prefilter_jobs(jobs: list, seen_set: set) -> tuple:
     candidates = []
     rejected_ids = []
-
+    project_board_markers = ("mostaql", "khamsat", "nafezly", "reddit")
+    project_terms = ("freelance", "freelancer", "project-based", "project based",
+                     "fixed-price", "fixed price", "one-off", "one off", "gig",
+                     "small project", "single project", "contract work")
     for job in jobs:
         jid = job["id"]
         if not TEST_MODE and jid in seen_set:
             continue
-
         blob = f"{job['title']} {job['description']}".lower()
-
+        platform = str(job.get("platform", "")).lower()
         if any(bad in blob for bad in EXCLUDE_KEYWORDS):
             rejected_ids.append(jid)
             continue
-
+        if not any(marker in platform for marker in project_board_markers):
+            if not any(term in blob for term in project_terms):
+                rejected_ids.append(jid)
+                continue
         hits = sum(1 for kw in STRONG_NICHE_KEYWORDS if kw in blob)
         if hits < 1:
             rejected_ids.append(jid)
             continue
-
         enriched = dict(job)
         enriched["keyword_hits"] = hits
         candidates.append(enriched)
-
-    # Sort strictly by (priority_tier ascending, STRONG_NICHE_KEYWORDS hits descending)
     candidates.sort(key=lambda j: (j["priority_tier"], -j["keyword_hits"]))
-
-    if TEST_MODE:
-        selected = candidates[:3]
-        if len(selected) < 3:
-            picked = {j["id"] for j in selected}
-            fallback_pool = sorted(jobs, key=lambda j: j["priority_tier"])
-            for j in fallback_pool:
-                if j["id"] not in picked:
-                    copy_j = dict(j)
-                    copy_j["keyword_hits"] = 0
-                    selected.append(copy_j)
-                    picked.add(j["id"])
-                if len(selected) >= 3:
-                    break
-        return selected, []
-
-    return candidates[:MAX_BATCH_SIZE], rejected_ids
+    return candidates[:MAX_BATCH_SIZE], ([] if TEST_MODE else rejected_ids)
 
 
 # ==============================================================================
 # 8. Two-Stage AI Funnel (100% AI-Solvable Scoring -> Proposal + Solver Prompt)
 # ==============================================================================
 def batch_score_jobs(client: genai.Client, light_models: list, candidates: list) -> dict:
-    compact = [
-        {
-            "id": j["id"],
-            "priority_tier": j["priority_tier"],
-            "platform": j["platform"],
-            "title": j["title"],
-            "budget": j["budget"],
-            "description": j["description"][:1100],
-        }
-        for j in candidates
-    ]
+    compact = [{"id": j["id"], "platform": j["platform"], "title": j["title"],
+                "budget": j["budget"], "description": j["description"][:1400]} for j in candidates]
+    prompt = f"""You are a strict gatekeeper for a freelancer who will personally deliver finished work to paying clients.
 
-    prompt = f"""You are evaluating freelance jobs for a "100% AI-Solvable Delivery" workflow where Gemini writes the COMPLETE deliverable in a single session and the user reviews and delivers it.
+ACCEPT ONLY a clearly scoped one-off digital project that Gemini can complete NOW using ONLY information in the listing.
+Every required input, schema, sample, URL, business rule and acceptance criterion must already be present.
+Reject if it needs client files/data/credentials, private accounts, paid tools, deployment, live system access, external human work, meetings, clarification, ongoing support, or binary design deliverables.
+Reject vague tasks, employee roles, full-time/part-time jobs, retainers, massive systems, and anything where a starting template is not the complete requested result.
+If ANY doubt or missing requirement exists, reject. Never infer missing details.
 
-Strict Scoring Rubric (1 to 10):
-- 9 to 10: Clear, self-contained digital deliverables Gemini can write completely right now (Python automation scripts, Web Scraping scripts, Excel VBA macros, Excel formulas/data cleaning, Power BI DAX/SQL queries, API/JSON pipelines). Give an extra priority boost to priority_tier 1 (Arabic/Gulf) and priority_tier 2 (direct clients).
-- 7 to 8: Clear technical or data task quickly completable with Gemini + minor adjustments.
-- 1 to 6 (AUTO-REJECT): Requires live human consulting/calls, on-site presence, paid third-party subscriptions, subjective creative branding, or massive multi-week enterprise systems.
-
-Return ONLY a valid JSON array (no extra text):
+Score 10 and eligible=true ONLY if ALL conditions are demonstrably met. Otherwise score 1-9 and eligible=false.
+Return one object for EVERY input job in a JSON array, and ONLY JSON:
 [
-  {{
-    "id": "exact job id",
-    "score": 9,
-    "language": "ar or en matching the job post",
-    "reason": "1 concise Arabic sentence explaining why Gemini can (or cannot) solve it 100% in one session"
-  }}
+ {{"id":"exact id","score":10,"eligible":true,"all_inputs_present":true,
+  "one_off_project":true,"deliverable_can_be_created_now":true,
+  "external_dependencies":false,"blockers":[],"language":"ar or en",
+  "reason":"Concise Arabic reason"}}
 ]
-
+For rejected jobs, eligible=false and list concrete blockers.
 Jobs:
 {json.dumps(compact, ensure_ascii=False)}
 """
-    parsed, used_model = call_gemini_json(client, light_models, "LIGHT", prompt)
+    parsed, used_model = call_gemini_json(client, light_models, "STRICT-ELIGIBILITY", prompt)
     scores = {}
     if isinstance(parsed, list):
         for item in parsed:
             if not isinstance(item, dict) or not item.get("id"):
                 continue
             try:
-                sc = int(item.get("score", 0))
+                score = int(item.get("score", 0))
             except (TypeError, ValueError):
-                sc = 0
+                score = 0
+            eligible = (item.get("eligible") is True and item.get("all_inputs_present") is True
+                        and item.get("one_off_project") is True
+                        and item.get("deliverable_can_be_created_now") is True
+                        and item.get("external_dependencies") is False
+                        and item.get("blockers") == [] and score == 10)
             scores[str(item["id"])] = {
-                "score": max(1, min(10, sc)),
+                "score": 10 if eligible else min(9, max(1, score)),
+                "eligible": eligible,
                 "language": str(item.get("language", "en")).lower(),
-                "reason": str(item.get("reason", "تقييم تلقائي")).strip(),
+                "reason": str(item.get("reason", "لم يجتز شروط التسليم الكامل")).strip(),
+                "blockers": item.get("blockers", []),
                 "model": used_model or "unknown",
             }
     return scores
