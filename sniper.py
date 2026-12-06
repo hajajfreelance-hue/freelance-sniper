@@ -23,7 +23,9 @@ from google import genai
 START_MONO = time.monotonic()
 MAX_RUNTIME_SECONDS = 480
 MAX_BATCH_SIZE = 10
-MAX_ALERTS_PER_RUN = 5
+MAX_ALERTS_PER_RUN = 2
+MAX_GEMINI_CALLS_PER_RUN = 3
+GEMINI_CALLS_THIS_RUN = 0
 MAX_SEEN_CAP = 1500
 MIN_SCORE_TO_SEND = 7
 GOLD_SCORE_THRESHOLD = 9
@@ -47,8 +49,6 @@ TIER_BADGES = {
 # 2. Gemini Dynamic Discovery, Priority Chains & DEAD_MODELS Memory
 # ==============================================================================
 EXCLUDED_MODEL_SUBSTRINGS = (
-    "gemini-2.",
-    "gemini-1.",
     "embedding",
     "imagen",
     "veo",
@@ -62,35 +62,8 @@ EXCLUDED_MODEL_SUBSTRINGS = (
     "bisociative",
 )
 
-LIGHT_PRIORITY = [
-    "gemini-4-hydrogen",
-    "hydrogen",
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "flash",
-    "lite",
-]
-
-HEAVY_PRIORITY = [
-    "gemini-4-neon",
-    "neon",
-    "gemini-4-carbon",
-    "carbon",
-    "gemini-4-argon",
-    "argon",
-    "gemini-4-pro",
-    "gemini-3.8-pro",
-    "gemini-3.7-pro",
-    "pro",
-    "gemini-4-hydrogen",
-    "hydrogen",
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "flash",
-]
+LIGHT_PRIORITY = ["gemini-2.5-flash", "gemini-2.0-flash", "flash"]
+HEAVY_PRIORITY = ["gemini-2.5-flash", "gemini-2.0-flash", "flash"]
 
 DEAD_MODELS = set()
 
@@ -202,6 +175,8 @@ def discover_models(client: genai.Client) -> tuple:
             if "gemini" not in low:
                 continue
             if any(bad in low for bad in EXCLUDED_MODEL_SUBSTRINGS):
+                continue
+            if "flash" not in low or "pro" in low:
                 continue
             actions = (
                 getattr(model, "supported_actions", None)
