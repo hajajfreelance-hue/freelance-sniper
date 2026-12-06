@@ -235,48 +235,41 @@ def extract_json_robust(raw_text: str):
 
 
 def call_gemini_json(client: genai.Client, models: list, tier_label: str, prompt: str):
+    global GEMINI_CALLS_THIS_RUN
     if not models:
-        print(f"[GEMINI] No models available for {tier_label}.")
+        print(f"[GEMINI] No Flash models available for {tier_label}.")
         return None, None
-
     for model_name in models:
-        if model_name in DEAD_MODELS:
-            continue
         if not has_time_budget(20.0):
             return None, None
-
-        for attempt in range(3):
+        if GEMINI_CALLS_THIS_RUN >= MAX_GEMINI_CALLS_PER_RUN:
+            print(f"[GEMINI] Per-run call cap ({MAX_GEMINI_CALLS_PER_RUN}) reached.")
+            return None, None
+        for attempt in range(2):
             try:
+                GEMINI_CALLS_THIS_RUN += 1
                 response = client.models.generate_content(model=model_name, contents=prompt)
-                raw = getattr(response, "text", "") or ""
-                parsed = extract_json_robust(raw)
+                parsed = extract_json_robust(getattr(response, "text", "") or "")
                 if parsed is not None:
-                    print(f"[GEMINI] OK ({tier_label}) -> {model_name}")
+                    print(f"[GEMINI] OK ({tier_label}) -> {model_name}; calls={GEMINI_CALLS_THIS_RUN}")
                     return parsed, model_name
-                print(f"[GEMINI] Malformed JSON from {model_name}; switching model.")
-                break
+                print(f"[GEMINI] Invalid JSON from {model_name}; stopping fallback.")
+                return None, None
             except Exception as exc:
                 err = str(exc).lower()
                 if "404" in err or "not found" in err:
-                    print(f"[GEMINI] 404 on {model_name} -> DEAD_MODELS.")
-                    DEAD_MODELS.add(model_name)
+                    print(f"[GEMINI] Model unavailable: {model_name}.")
                     break
                 if "429" in err or "resource_exhausted" in err or "quota" in err:
-                    print(f"[GEMINI] 429/Quota on {model_name} -> DEAD_MODELS immediately.")
-                    DEAD_MODELS.add(model_name)
-                    break
-                if "503" in err or "unavailable" in err or "overloaded" in err:
-                    if attempt < 2:
-                        wait_s = 3 if attempt == 0 else 6
-                        print(f"[GEMINI] 503 on {model_name} (retry {attempt + 1}/2 in {wait_s}s)...")
-                        time.sleep(wait_s)
-                        continue
-                    print(f"[GEMINI] 503 persisted on {model_name}; falling back.")
-                    break
+                    print("[GEMINI] Quota/rate limit reached; stopping Gemini calls for this run.")
+                    return None, None
+                if ("503" in err or "unavailable" in err or "overloaded" in err) and attempt == 0:
+                    print("[GEMINI] Temporary overload; one retry.")
+                    time.sleep(3)
+                    continue
                 print(f"[GEMINI] Error on {model_name}: {exc}")
                 break
-
-    print(f"[GEMINI] All models exhausted for {tier_label}.")
+    print(f"[GEMINI] No usable Flash model for {tier_label}.")
     return None, None
 
 
