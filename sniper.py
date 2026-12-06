@@ -5,10 +5,13 @@ if hasattr(sys.stdout, "reconfigure"):
 
 import hashlib
 import html
+import io
 import json
 import os
 import re
 import time
+import ast
+import zipfile
 from datetime import datetime, timezone
 
 import feedparser
@@ -23,9 +26,15 @@ from google import genai
 START_MONO = time.monotonic()
 MAX_RUNTIME_SECONDS = 480
 MAX_BATCH_SIZE = 10
-MAX_ALERTS_PER_RUN = 5
+MAX_ALERTS_PER_RUN = 2
+MAX_GEMINI_CALLS_PER_RUN = 5
+MAX_GEMINI_CALLS_PER_DAY = 20
+GEMINI_USAGE_FILE = "gemini_usage.json"
+GEMINI_CALLS_THIS_RUN = 0
+GEMINI_CALLS_TODAY = 0
+GEMINI_USAGE_DATE = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 MAX_SEEN_CAP = 1500
-MIN_SCORE_TO_SEND = 7
+MIN_SCORE_TO_SEND = 10
 GOLD_SCORE_THRESHOLD = 9
 SEEN_FILE = "seen_jobs.json"
 
@@ -47,8 +56,6 @@ TIER_BADGES = {
 # 2. Gemini Dynamic Discovery, Priority Chains & DEAD_MODELS Memory
 # ==============================================================================
 EXCLUDED_MODEL_SUBSTRINGS = (
-    "gemini-2.",
-    "gemini-1.",
     "embedding",
     "imagen",
     "veo",
@@ -62,35 +69,8 @@ EXCLUDED_MODEL_SUBSTRINGS = (
     "bisociative",
 )
 
-LIGHT_PRIORITY = [
-    "gemini-4-hydrogen",
-    "hydrogen",
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "gemini-3.5-flash",
-    "flash",
-    "lite",
-]
-
-HEAVY_PRIORITY = [
-    "gemini-4-neon",
-    "neon",
-    "gemini-4-carbon",
-    "carbon",
-    "gemini-4-argon",
-    "argon",
-    "gemini-4-pro",
-    "gemini-3.8-pro",
-    "gemini-3.7-pro",
-    "pro",
-    "gemini-4-hydrogen",
-    "hydrogen",
-    "gemini-3.8-flash",
-    "gemini-3.7-flash",
-    "gemini-3.6-flash",
-    "flash",
-]
+LIGHT_PRIORITY = ["gemini-2.5-flash", "gemini-2.0-flash", "flash"]
+HEAVY_PRIORITY = ["gemini-2.5-flash", "gemini-2.0-flash", "flash"]
 
 DEAD_MODELS = set()
 
@@ -126,7 +106,88 @@ EXCLUDE_KEYWORDS = [
     "تصميم شعار", "مونتاج فيديو", "تعليق صوتي", "فوتوشوب", "حضور ميداني",
     "عمل مكتبي حضوري", "توصيل طلبات", "مبيعات ميدانية", "تصميم معماري",
     "ديكور داخلي", "مكالمات مبيعات",
+    "full-time", "full time", "permanent position", "permanent role",
+    "employee position", "employment opportunity", "annual salary",
+    "monthly salary", "career opportunity", "staff position",
 ]
+
+
+
+def load_gemini_usage() -> None:
+    global GEMINI_CALLS_TODAY, GEMINI_USAGE_DATE
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    GEMINI_USAGE_DATE = today
+    GEMINI_CALLS_TODAY = 0
+    try:
+        with open(GEMINI_USAGE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if data.get("date") == today:
+            GEMINI_CALLS_TODAY = max(0, int(data.get("calls", 0)))
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        print(f"[GEMINI] Usage ledger unreadable; starting at zero: {exc}")
+
+
+def record_gemini_call() -> None:
+    global GEMINI_CALLS_TODAY
+    GEMINI_CALLS_TODAY += 1
+    payload = {"date": GEMINI_USAGE_DATE, "calls": GEMINI_CALLS_TODAY,
+               "daily_limit": MAX_GEMINI_CALLS_PER_DAY}
+    with open(GEMINI_USAGE_FILE, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+
+
+SOURCE_POLL_FILE = "source_poll_state.json"
+SOURCE_POLL_INTERVALS = {
+    "Mostaql": 15,
+    "Khamsat": 15,
+    "Nafezly": 15,
+    "Reddit": 30,
+    "Hacker News": 60,
+    "RemoteOK": 60,
+    "We Work Remotely": 60,
+    "Himalayas": 1440,
+}
+
+
+def load_source_poll_state() -> dict:
+    try:
+        with open(SOURCE_POLL_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        print(f"[SOURCES] Poll-state file unreadable; polling all sources: {exc}")
+        return {}
+
+
+def poll_source(name: str, fetcher, state: dict) -> list:
+    interval = SOURCE_POLL_INTERVALS[name]
+    now = datetime.now(timezone.utc)
+    if not TEST_MODE:
+        try:
+            last = datetime.fromisoformat(str(state.get(name, "")).replace("Z", "+00:00"))
+            age_minutes = (now - last).total_seconds() / 60
+            if age_minutes < interval:
+                print(f"[SOURCES] Skip {name}; last checked {age_minutes:.0f}m ago (interval {interval}m).")
+                return []
+        except (TypeError, ValueError):
+            pass
+    try:
+        jobs = fetcher()
+        state[name] = now.isoformat()
+        return jobs or []
+    except Exception as exc:
+        print(f"[SOURCES] {name} poll failed: {exc}")
+        return []
+
+
+def save_source_poll_state(state: dict) -> None:
+    with open(SOURCE_POLL_FILE, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2)
+
 
 
 def time_remaining() -> float:
@@ -203,6 +264,8 @@ def discover_models(client: genai.Client) -> tuple:
                 continue
             if any(bad in low for bad in EXCLUDED_MODEL_SUBSTRINGS):
                 continue
+            if "flash" not in low or "pro" in low:
+                continue
             actions = (
                 getattr(model, "supported_actions", None)
                 or getattr(model, "supported_generation_methods", None)
@@ -260,48 +323,45 @@ def extract_json_robust(raw_text: str):
 
 
 def call_gemini_json(client: genai.Client, models: list, tier_label: str, prompt: str):
+    global GEMINI_CALLS_THIS_RUN
     if not models:
-        print(f"[GEMINI] No models available for {tier_label}.")
+        print(f"[GEMINI] No Flash models available for {tier_label}.")
         return None, None
-
     for model_name in models:
-        if model_name in DEAD_MODELS:
-            continue
         if not has_time_budget(20.0):
             return None, None
-
-        for attempt in range(3):
+        if GEMINI_CALLS_THIS_RUN >= MAX_GEMINI_CALLS_PER_RUN:
+            print(f"[GEMINI] Per-run call cap ({MAX_GEMINI_CALLS_PER_RUN}) reached.")
+            return None, None
+        if GEMINI_CALLS_TODAY >= MAX_GEMINI_CALLS_PER_DAY:
+            print(f"[GEMINI] Daily call cap ({MAX_GEMINI_CALLS_PER_DAY}) reached; waiting for UTC reset.")
+            return None, None
+        for attempt in range(2):
             try:
+                GEMINI_CALLS_THIS_RUN += 1
+                record_gemini_call()
                 response = client.models.generate_content(model=model_name, contents=prompt)
-                raw = getattr(response, "text", "") or ""
-                parsed = extract_json_robust(raw)
+                parsed = extract_json_robust(getattr(response, "text", "") or "")
                 if parsed is not None:
-                    print(f"[GEMINI] OK ({tier_label}) -> {model_name}")
+                    print(f"[GEMINI] OK ({tier_label}) -> {model_name}; calls={GEMINI_CALLS_THIS_RUN}")
                     return parsed, model_name
-                print(f"[GEMINI] Malformed JSON from {model_name}; switching model.")
-                break
+                print(f"[GEMINI] Invalid JSON from {model_name}; stopping fallback.")
+                return None, None
             except Exception as exc:
                 err = str(exc).lower()
                 if "404" in err or "not found" in err:
-                    print(f"[GEMINI] 404 on {model_name} -> DEAD_MODELS.")
-                    DEAD_MODELS.add(model_name)
+                    print(f"[GEMINI] Model unavailable: {model_name}.")
                     break
                 if "429" in err or "resource_exhausted" in err or "quota" in err:
-                    print(f"[GEMINI] 429/Quota on {model_name} -> DEAD_MODELS immediately.")
-                    DEAD_MODELS.add(model_name)
-                    break
-                if "503" in err or "unavailable" in err or "overloaded" in err:
-                    if attempt < 2:
-                        wait_s = 3 if attempt == 0 else 6
-                        print(f"[GEMINI] 503 on {model_name} (retry {attempt + 1}/2 in {wait_s}s)...")
-                        time.sleep(wait_s)
-                        continue
-                    print(f"[GEMINI] 503 persisted on {model_name}; falling back.")
-                    break
+                    print("[GEMINI] Quota/rate limit reached; stopping Gemini calls for this run.")
+                    return None, None
+                if ("503" in err or "unavailable" in err or "overloaded" in err) and attempt == 0:
+                    print("[GEMINI] Temporary overload; one retry.")
+                    time.sleep(3)
+                    continue
                 print(f"[GEMINI] Error on {model_name}: {exc}")
                 break
-
-    print(f"[GEMINI] All models exhausted for {tier_label}.")
+    print(f"[GEMINI] No usable Flash model for {tier_label}.")
     return None, None
 
 
@@ -658,6 +718,51 @@ def fetch_remoteok_jobs() -> list:
     return jobs
 
 
+
+def fetch_himalayas_contract_jobs() -> list:
+    """Tier 3: Free public RSS; keep only clearly contract/freelance/part-time roles."""
+    print("[TIER 3] Fetching Himalayas public RSS (contract/freelance filter)...")
+    url = "https://himalayas.app/jobs/rss"
+    headers = {"User-Agent": "AI-Freelance-Sniper/1.0 (public RSS monitor)"}
+    contract_terms = ("freelance", "contract", "contractor", "part-time", "part time", "project-based")
+    found = {}
+    try:
+        resp = requests.get(url, headers=headers, timeout=15)
+        if resp.status_code != 200:
+            print(f"[TIER 3] Himalayas RSS HTTP {resp.status_code}; skipping.")
+            return []
+        parsed = feedparser.parse(resp.content)
+        for entry in parsed.entries[:100]:
+            title = (entry.get("title") or "").strip()
+            summary = clean_html_text(entry.get("summary") or entry.get("content", [{}])[0].get("value", ""))
+            blob = f"{title} {summary}".lower()
+            if not any(term in blob for term in contract_terms):
+                continue
+            if not any(k in blob for k in REMOTE_CONTRACT_KEYWORDS):
+                continue
+            link = (entry.get("link") or entry.get("id") or "").strip()
+            if not link:
+                continue
+            raw_id = entry.get("id") or link
+            jid = f"him_{short_hash(raw_id)}"
+            found[jid] = {
+                "id": jid,
+                "platform": "Himalayas (contract/freelance RSS)",
+                "priority_tier": 3,
+                "title": title,
+                "url": link,
+                "description": (summary or title)[:2200],
+                "budget": "Remote contract (budget not listed)",
+                "lang": "en",
+            }
+    except Exception as exc:
+        print(f"[TIER 3] Himalayas RSS warning: {exc}")
+    jobs = list(found.values())
+    print(f"[TIER 3] Himalayas collected {len(jobs)} contract-like listings.")
+    return jobs
+
+
+
 def fetch_wwr_jobs() -> list:
     """Tier 3: Fetch We Work Remotely Programming & Data RSS feeds."""
     print("[TIER 3] Fetching We Work Remotely RSS (Programming & Data)...")
@@ -714,153 +819,214 @@ def fetch_wwr_jobs() -> list:
 def prefilter_jobs(jobs: list, seen_set: set) -> tuple:
     candidates = []
     rejected_ids = []
-
+    project_board_markers = ("mostaql", "khamsat", "nafezly", "reddit")
+    project_terms = ("freelance", "freelancer", "project-based", "project based",
+                     "fixed-price", "fixed price", "one-off", "one off", "gig",
+                     "small project", "single project", "contract work")
     for job in jobs:
         jid = job["id"]
         if not TEST_MODE and jid in seen_set:
             continue
-
         blob = f"{job['title']} {job['description']}".lower()
-
+        platform = str(job.get("platform", "")).lower()
         if any(bad in blob for bad in EXCLUDE_KEYWORDS):
             rejected_ids.append(jid)
             continue
-
+        if not any(marker in platform for marker in project_board_markers):
+            if not any(term in blob for term in project_terms):
+                rejected_ids.append(jid)
+                continue
         hits = sum(1 for kw in STRONG_NICHE_KEYWORDS if kw in blob)
         if hits < 1:
             rejected_ids.append(jid)
             continue
-
         enriched = dict(job)
         enriched["keyword_hits"] = hits
         candidates.append(enriched)
-
-    # Sort strictly by (priority_tier ascending, STRONG_NICHE_KEYWORDS hits descending)
     candidates.sort(key=lambda j: (j["priority_tier"], -j["keyword_hits"]))
-
-    if TEST_MODE:
-        selected = candidates[:3]
-        if len(selected) < 3:
-            picked = {j["id"] for j in selected}
-            fallback_pool = sorted(jobs, key=lambda j: j["priority_tier"])
-            for j in fallback_pool:
-                if j["id"] not in picked:
-                    copy_j = dict(j)
-                    copy_j["keyword_hits"] = 0
-                    selected.append(copy_j)
-                    picked.add(j["id"])
-                if len(selected) >= 3:
-                    break
-        return selected, []
-
-    return candidates[:MAX_BATCH_SIZE], rejected_ids
+    return candidates[:3 if TEST_MODE else MAX_BATCH_SIZE], ([] if TEST_MODE else rejected_ids)
 
 
 # ==============================================================================
 # 8. Two-Stage AI Funnel (100% AI-Solvable Scoring -> Proposal + Solver Prompt)
 # ==============================================================================
 def batch_score_jobs(client: genai.Client, light_models: list, candidates: list) -> dict:
-    compact = [
-        {
-            "id": j["id"],
-            "priority_tier": j["priority_tier"],
-            "platform": j["platform"],
-            "title": j["title"],
-            "budget": j["budget"],
-            "description": j["description"][:1100],
-        }
-        for j in candidates
-    ]
+    compact = [{"id": j["id"], "platform": j["platform"], "title": j["title"],
+                "budget": j["budget"], "description": j["description"][:1400]} for j in candidates]
+    prompt = f"""You are a strict gatekeeper for a freelancer who will personally deliver finished work to paying clients.
 
-    prompt = f"""You are evaluating freelance jobs for a "100% AI-Solvable Delivery" workflow where Gemini writes the COMPLETE deliverable in a single session and the user reviews and delivers it.
+ACCEPT ONLY a clearly scoped one-off digital project that Gemini can complete NOW using ONLY information in the listing.
+Every required input, schema, sample, URL, business rule and acceptance criterion must already be present.
+Reject if it needs client files/data/credentials, private accounts, paid tools, deployment, live system access, external human work, meetings, clarification, ongoing support, or binary design deliverables.
+Reject vague tasks, employee roles, full-time/part-time jobs, retainers, massive systems, and anything where a starting template is not the complete requested result.
+If ANY doubt or missing requirement exists, reject. Never infer missing details.
 
-Strict Scoring Rubric (1 to 10):
-- 9 to 10: Clear, self-contained digital deliverables Gemini can write completely right now (Python automation scripts, Web Scraping scripts, Excel VBA macros, Excel formulas/data cleaning, Power BI DAX/SQL queries, API/JSON pipelines). Give an extra priority boost to priority_tier 1 (Arabic/Gulf) and priority_tier 2 (direct clients).
-- 7 to 8: Clear technical or data task quickly completable with Gemini + minor adjustments.
-- 1 to 6 (AUTO-REJECT): Requires live human consulting/calls, on-site presence, paid third-party subscriptions, subjective creative branding, or massive multi-week enterprise systems.
-
-Return ONLY a valid JSON array (no extra text):
+Score 10 and eligible=true ONLY if ALL conditions are demonstrably met. Otherwise score 1-9 and eligible=false.
+Return one object for EVERY input job in a JSON array, and ONLY JSON:
 [
-  {{
-    "id": "exact job id",
-    "score": 9,
-    "language": "ar or en matching the job post",
-    "reason": "1 concise Arabic sentence explaining why Gemini can (or cannot) solve it 100% in one session"
-  }}
+ {{"id":"exact id","score":10,"eligible":true,"all_inputs_present":true,
+  "one_off_project":true,"deliverable_can_be_created_now":true,
+  "external_dependencies":false,"blockers":[],"language":"ar or en",
+  "reason":"Concise Arabic reason"}}
 ]
-
+For rejected jobs, eligible=false and list concrete blockers.
 Jobs:
 {json.dumps(compact, ensure_ascii=False)}
 """
-    parsed, used_model = call_gemini_json(client, light_models, "LIGHT", prompt)
+    parsed, used_model = call_gemini_json(client, light_models, "STRICT-ELIGIBILITY", prompt)
     scores = {}
     if isinstance(parsed, list):
         for item in parsed:
             if not isinstance(item, dict) or not item.get("id"):
                 continue
             try:
-                sc = int(item.get("score", 0))
+                score = int(item.get("score", 0))
             except (TypeError, ValueError):
-                sc = 0
+                score = 0
+            eligible = (item.get("eligible") is True and item.get("all_inputs_present") is True
+                        and item.get("one_off_project") is True
+                        and item.get("deliverable_can_be_created_now") is True
+                        and item.get("external_dependencies") is False
+                        and item.get("blockers") == [] and score == 10)
             scores[str(item["id"])] = {
-                "score": max(1, min(10, sc)),
+                "score": 10 if eligible else min(9, max(1, score)),
+                "eligible": eligible,
                 "language": str(item.get("language", "en")).lower(),
-                "reason": str(item.get("reason", "تقييم تلقائي")).strip(),
+                "reason": str(item.get("reason", "لم يجتز شروط التسليم الكامل")).strip(),
+                "blockers": item.get("blockers", []),
                 "model": used_model or "unknown",
             }
     return scores
 
 
-def generate_proposal_and_plan(client: genai.Client, heavy_models: list, job: dict, score_info: dict):
+ALLOWED_DELIVERABLE_EXTENSIONS = {
+    ".py", ".sql", ".md", ".txt", ".json", ".csv", ".html", ".css",
+    ".js", ".ts", ".xml", ".yaml", ".yml", ".bas", ".vba", ".dax",
+    ".ps1", ".sh", ".r", ".ipynb",
+}
+PLACEHOLDER_PATTERN = re.compile(
+    r"(?i)(TODO|TBD|FIXME|YOUR_API_KEY|INSERT_YOUR|REPLACE_ME|<your_[^>]+>|\[CLIENT TO PROVIDE\])"
+)
+
+
+def build_deliverable_zip(files: list, readme: str, qa_checks: list) -> tuple:
+    if not isinstance(files, list) or not 1 <= len(files) <= 8:
+        return None, "Invalid deliverable file count"
+    total = 0
+    normalized = []
+    for item in files:
+        if not isinstance(item, dict):
+            return None, "Invalid file record"
+        filename = str(item.get("filename", "")).strip()
+        content = item.get("content")
+        if (not filename or filename != os.path.basename(filename)
+                or filename in {".", ".."} or "/" in filename or "\\" in filename):
+            return None, "Unsafe filename"
+        ext = os.path.splitext(filename)[1].lower()
+        if ext not in ALLOWED_DELIVERABLE_EXTENSIONS:
+            return None, f"Unsupported extension: {ext}"
+        if not isinstance(content, str) or not content.strip():
+            return None, f"Empty file: {filename}"
+        encoded = content.encode("utf-8")
+        total += len(encoded)
+        if len(encoded) > 80000 or total > 180000:
+            return None, "Deliverable exceeds size limit"
+        if PLACEHOLDER_PATTERN.search(content):
+            return None, f"Placeholder detected in {filename}"
+        if ext == ".py":
+            try:
+                ast.parse(content)
+            except SyntaxError as exc:
+                return None, f"Python syntax error in {filename}: {exc}"
+        if ext == ".json":
+            try:
+                json.loads(content)
+            except json.JSONDecodeError as exc:
+                return None, f"Invalid JSON in {filename}: {exc}"
+        normalized.append((filename, content))
+    if len({name.lower() for name, _ in normalized}) != len(normalized):
+        return None, "Duplicate filenames"
+    if not isinstance(readme, str) or len(readme.strip()) < 80:
+        return None, "Incomplete README"
+    if PLACEHOLDER_PATTERN.search(readme):
+        return None, "Placeholder detected in README"
+    if not isinstance(qa_checks, list) or len(qa_checks) < 2:
+        return None, "Insufficient QA checklist"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("README.md", readme)
+        for filename, content in normalized:
+            archive.writestr(filename, content)
+        archive.writestr("QUALITY_CHECKS.md", "# QA checklist\n\nThese are suggested checks, not proof of execution. A human must run and verify the deliverable before client handoff.\n\n" + "\n".join(
+            f"- {str(check).strip()}" for check in qa_checks if str(check).strip()
+        ))
+    return buffer.getvalue(), None
+
+
+def generate_complete_package(client: genai.Client, heavy_models: list, job: dict, score_info: dict):
     lang = score_info.get("language") or job.get("lang") or "en"
     lang_rule = (
-        "Write `proposal` in crisp, natural, practical business Arabic (NO stiff openings like 'تحية طيبة وبعد' or 'أتمنى أن تكون بخير')."
+        "Write the proposal in natural, concise business Arabic."
         if lang.startswith("ar")
-        else "Write `proposal` in sharp, direct business English (ZERO robotic clichés like 'I hope this finds you well' or 'Dear client')."
+        else "Write the proposal in natural, concise business English."
     )
+    prompt = f"""Create the actual complete client deliverable NOW. Do not create a plan or a prompt for another AI.
 
-    prompt = f"""You are preparing two ready-to-use assets for a "100% AI-Solvable Delivery" freelancer (Industrial Engineer specializing in Python Automation, Web Scraping, Excel VBA/Formulas, Power BI DAX/SQL, and Data Cleaning):
+The job has passed a strict gate: it is a one-off digital project, all required inputs are present in the listing, and Gemini should be able to complete it without client follow-up or external access.
 
-Job:
-- Tier: {TIER_BADGES.get(job['priority_tier'], '')}
-- Platform: {job['platform']}
-- Title: {job['title']}
-- Budget: {job['budget']}
-- Description:
+JOB:
+Platform: {job['platform']}
+Title: {job['title']}
+Budget: {job['budget']}
+Full description:
 {job['description']}
 
-Asset 1 (`proposal`):
-- {lang_rule}
-- Ultra-human, direct diagnostic message (4 to 6 short sentences, under 125 words).
-- Jump straight into solving the client's exact technical requirement in sentence 1.
-- Mention exact concrete technical approach (Python/VBA/DAX/SQL/Scraping) and fast turnaround.
-- End with 1 short, smart clarifying question to invite a reply.
-
-Asset 2 (`gemini_solver_prompt`):
-- Write this ALWAYS in precise technical English.
-- This is a COMPLETE, self-contained engineering prompt the user will copy-paste directly into a fresh Gemini chat the moment the client accepts.
-- It must instruct Gemini to produce the 100% finished, runnable deliverable with ZERO placeholders (complete Python script, full VBA module, exact Excel formulas, DAX/SQL queries, setup/usage instructions, and error handling).
-- Explicitly include instructions on how Gemini should ingest and adapt to any client sample file, CSV/Excel schema, URL, or credentials placeholder when the user attaches it.
-
-Asset 3 (`estimated_delivery`):
-- Very short delivery time estimate (e.g. "1-2 hours" or "2-4 hours").
-
-Return ONLY valid JSON:
+Return ONLY valid JSON with this schema:
 {{
-  "proposal": "...",
-  "gemini_solver_prompt": "...",
-  "estimated_delivery": "1-2 hours"
+  "proposal": "A concise, truthful proposal of 3-5 sentences. Do not claim credentials or past experience not supplied.",
+  "readme": "A complete client-facing README with purpose, files, prerequisites, exact setup and usage instructions, and limitations. No placeholders.",
+  "deliverable_files": [
+    {{"filename": "solution.py", "content": "FULL COMPLETE FILE CONTENT"}}
+  ],
+  "qa_checks": ["Specific checks actually performed on the generated content"],
+  "estimated_delivery": "realistic short estimate",
+  "limitations": []
 }}
+
+DELIVERABLE RULES:
+- Generate every file needed to satisfy the posted requirements, not a skeleton, sample, outline, pseudocode, tutorial, or starter template.
+- No TODO/TBD/FIXME, no placeholder credentials, no fake sample results, no invented access, and no hidden dependency on missing client files.
+- Include robust error handling and exact run instructions where relevant.
+- If the post asks for data analysis, only use data actually supplied in the post; if data is missing, refuse by returning an empty deliverable_files array and explain why.
+- Keep files text-based and self-contained. List all third-party packages and exact installation commands in README.
+- QA checks must be truthful; do not claim code was executed unless it was actually executed. State static checks separately.
+- If the requested work cannot genuinely be completed from the post alone, return empty deliverable_files and explain why in limitations.
+- {lang_rule}
 """
-    parsed, used_model = call_gemini_json(client, heavy_models, "HEAVY", prompt)
-    if isinstance(parsed, dict) and parsed.get("proposal") and parsed.get("gemini_solver_prompt"):
-        return {
-            "proposal": str(parsed["proposal"]).strip(),
-            "gemini_solver_prompt": str(parsed["gemini_solver_prompt"]).strip(),
-            "estimated_delivery": str(parsed.get("estimated_delivery", "1-3 hours")).strip(),
-            "model": used_model or "unknown",
-        }
-    return None
+    parsed, used_model = call_gemini_json(client, heavy_models, "COMPLETE-DELIVERABLE", prompt)
+    if not isinstance(parsed, dict) or not parsed.get("proposal"):
+        return None
+    zip_bytes, error = build_deliverable_zip(
+        parsed.get("deliverable_files"), parsed.get("readme", ""), parsed.get("qa_checks", [])
+    )
+    if error:
+        print(f"[DELIVERABLE] Package rejected: {error}")
+        return None
+    limitations = parsed.get("limitations", [])
+    if limitations:
+        print(f"[DELIVERABLE] Model reported limitations: {limitations}")
+        return None
+    files = parsed.get("deliverable_files", [])
+    return {
+        "proposal": str(parsed["proposal"]).strip(),
+        "readme": str(parsed["readme"]).strip(),
+        "qa_checks": [str(x).strip() for x in parsed["qa_checks"]],
+        "deliverable_files": files,
+        "deliverable_zip": zip_bytes,
+        "deliverable_filename": f"deliverable-{job['id']}.zip",
+        "estimated_delivery": str(parsed.get("estimated_delivery", "Needs review")).strip(),
+        "model": used_model or "unknown",
+    }
 
 
 # ==============================================================================
@@ -884,13 +1050,22 @@ def chunk_string(text: str, limit: int = 1850) -> list:
     return chunks
 
 
-def post_discord(webhook_url: str, payload: dict) -> bool:
+def post_discord(webhook_url: str, payload: dict, attachment: tuple = None) -> bool:
     if not webhook_url:
         print("[DISCORD] Webhook URL missing.")
         return False
     for attempt in range(2):
         try:
-            resp = requests.post(webhook_url, json=payload, timeout=15)
+            if attachment:
+                filename, file_bytes = attachment
+                resp = requests.post(
+                    webhook_url,
+                    data={"payload_json": json.dumps(payload, ensure_ascii=False)},
+                    files={"files[0]": (filename, file_bytes, "application/zip")},
+                    timeout=45,
+                )
+            else:
+                resp = requests.post(webhook_url, json=payload, timeout=15)
             if resp.status_code in (200, 204):
                 time.sleep(1.1)
                 return True
@@ -914,72 +1089,77 @@ def post_discord(webhook_url: str, payload: dict) -> bool:
 def send_discord_alert(job: dict, score_info: dict, content_pack: dict) -> bool:
     score = score_info["score"]
     is_gold = score >= GOLD_SCORE_THRESHOLD
-    webhook = DISCORD_WEBHOOK_GOLD if is_gold else DISCORD_WEBHOOK_NORMAL
+    webhook = (DISCORD_WEBHOOK_GOLD or DISCORD_WEBHOOK_NORMAL) if is_gold else (DISCORD_WEBHOOK_NORMAL or DISCORD_WEBHOOK_GOLD)
     color = 0xF59E0B if is_gold else 0x10B981
     tier_badge = TIER_BADGES.get(job["priority_tier"], "🎯 فرصة")
-    tier_icon = tier_badge.split()[0]
-
-    prefix = "🧪 [TEST] " if TEST_MODE else ""
-    title = f"{prefix}{tier_icon} ({score}/10) — {job['title']}"[:250]
-
+    title = f"{'🧪 [TEST] ' if TEST_MODE else ''}{tier_badge.split()[0]} ({score}/10) — {job['title']}"[:250]
+    proposal = content_pack["proposal"][:1800]
+    files = content_pack["deliverable_files"]
+    qa = content_pack["qa_checks"]
+    description = (
+        f"**العرض الجاهز للعميل:**\n{proposal}\n\n"
+        f"**ملف التسليم المرفق:** {content_pack['deliverable_filename']} "
+        f"({len(files)} ملف/ملفات)\n"
+        f"**فحوصات الجودة المسجلة:** {len(qa)}\n"
+        "راجع الملفات واختبرها قبل إرسالها للعميل."
+    )
     fields = [
         {"name": "مستوى الأولوية", "value": tier_badge[:1024], "inline": True},
         {"name": "المنصة", "value": str(job["platform"])[:1024], "inline": True},
         {"name": "الميزانية", "value": str(job["budget"])[:1024], "inline": True},
-        {"name": "التقييم / التسليم", "value": f"**{score}/10** | ⏱️ {content_pack['estimated_delivery']}"[:1024], "inline": True},
-        {"name": "سبب التقييم (100% AI-Solvable)", "value": (score_info.get("reason") or "قابل للحل الكامل عبر Gemini")[:1024], "inline": False},
+        {"name": "التقييم", "value": f"{score}/10 — قبول صارم فقط", "inline": True},
+        {"name": "سبب القبول", "value": str(score_info.get("reason", ""))[:1024], "inline": False},
+        {"name": "ملفات التسليم", "value": "\n".join(f"• {x['filename']}" for x in files)[:1024], "inline": False},
     ]
-
-    prop_clean = content_pack["proposal"].replace("```", "'''")
-    solver_clean = content_pack["gemini_solver_prompt"].replace("```", "'''")
-
-    prop_block = f"✍️ **العرض الجاهز للنسخ (Proposal):**\n```text\n{prop_clean}\n```"
-    solver_block = f"🤖 **برومبت الحل الفوري (انسخه في Gemini لتوليد التسليم كاملاً):**\n```text\n{solver_clean}\n```"
-    combined = f"{prop_block}\n\n{solver_block}"
-
-    # Respect all Discord limits: field <= 1024, desc <= 4096, total embed <= 6000, follow-up <= 1950
-    overhead = sum(len(f["name"]) + len(f["value"]) for f in fields) + len(title) + 180
-    safe_desc_max = min(3800, max(1200, 5600 - overhead))
-
-    followups = []
-    if len(combined) <= safe_desc_max:
-        embed_desc = combined
-    elif len(prop_block) <= safe_desc_max:
-        embed_desc = prop_block
-        solver_chunks = chunk_string(solver_clean, 1750)
-        for idx, ch in enumerate(solver_chunks, start=1):
-            hdr = (
-                f"🤖 **برومبت الحل الفوري (انسخه في Gemini لتوليد التسليم كاملاً) [{idx}/{len(solver_chunks)}]:**\n"
-                if len(solver_chunks) > 1
-                else "🤖 **برومبت الحل الفوري (انسخه في Gemini لتوليد التسليم كاملاً):**\n"
-            )
-            followups.append(f"{hdr}```text\n{ch}\n```"[:1950])
-    else:
-        embed_desc = "📌 **العرض وبرومبت الحل الفوري مُرسلان أدناه في مربعات كود مقسّمة تلقائياً:**"
-        for ch in chunk_string(prop_clean, 1750):
-            followups.append(f"✍️ **العرض الجاهز للنسخ (Proposal):**\n```text\n{ch}\n```"[:1950])
-        for ch in chunk_string(solver_clean, 1750):
-            followups.append(f"🤖 **برومبت الحل الفوري (انسخه في Gemini لتوليد التسليم كاملاً):**\n```text\n{ch}\n```"[:1950])
-
     embed = {
         "title": title,
         "url": job["url"],
-        "description": embed_desc[:4096],
+        "description": description[:4096],
         "color": color,
         "fields": fields,
-        "footer": {
-            "text": f"Score: {score_info.get('model')} | Solver: {content_pack.get('model')}"
-        },
+        "footer": {"text": f"Eligibility: strict 10/10 | Gemini: {content_pack.get('model')}"},
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-
-    sent = post_discord(webhook, {"embeds": [embed]})
+    sent = post_discord(
+        webhook, {"embeds": [embed]},
+        attachment=(content_pack["deliverable_filename"], content_pack["deliverable_zip"])
+    )
     if sent:
-        for msg in followups:
-            post_discord(webhook, {"content": msg[:1950]})
-        channel_lbl = "GOLD" if is_gold else "NORMAL"
-        print(f"[DISCORD] Sent {job['id']} (tier={job['priority_tier']}, score={score}) -> {channel_lbl}.")
+        print(f"[DISCORD] Complete package delivered for {job['id']} -> {'GOLD' if is_gold else 'NORMAL'}.")
     return sent
+
+
+def process_candidates(client, heavy_models: list, candidates: list, scores: dict, rejected_ids: list):
+    """Only mark explicitly rejected tasks or complete packaged deliveries as seen."""
+    completed_ids = list(rejected_ids)
+    alerts_sent = 0
+    for job in candidates:
+        if not has_time_budget(45.0):
+            break
+        job_id = job["id"]
+        info = scores.get(job_id)
+        if not info:
+            print(f"[EVAL] No complete eligibility result for {job_id}; retry later.")
+            continue
+        if info.get("eligible") is False or info.get("score", 0) < MIN_SCORE_TO_SEND:
+            completed_ids.append(job_id)
+            continue
+        if not (info.get("eligible") is True and info.get("score") == 10):
+            print(f"[EVAL] {job_id} did not satisfy every strict gate; retry later.")
+            continue
+        if alerts_sent >= MAX_ALERTS_PER_RUN:
+            print(f"[GUARD] Alert cap ({MAX_ALERTS_PER_RUN}); remaining jobs stay eligible.")
+            break
+        pack = generate_complete_package(client, heavy_models, job, info)
+        if not pack:
+            print(f"[DELIVERABLE] No validated complete package for {job_id}; retry later.")
+            continue
+        if send_discord_alert(job, info, pack):
+            alerts_sent += 1
+            completed_ids.append(job_id)
+        else:
+            print(f"[DISCORD] Package attachment failed for {job_id}; retry later.")
+    return completed_ids, alerts_sent
 
 
 # ==============================================================================
@@ -999,20 +1179,30 @@ def main():
         print("[ERROR] Discord webhook secrets are missing.")
         sys.exit(1)
 
+    load_gemini_usage()
+    print(f"[GEMINI] Daily usage: {GEMINI_CALLS_TODAY}/{MAX_GEMINI_CALLS_PER_DAY} calls (UTC).")
     seen_list = load_seen_ids()
     seen_set = set(seen_list)
     print(f"[STATE] Loaded {len(seen_set)} seen IDs.")
 
-    # Poll all 7 free sources (isolated per-source error handling)
+    # Poll each public source at its own interval to avoid unnecessary requests.
+    source_state = load_source_poll_state()
+    source_fetchers = [
+        ("Mostaql", fetch_mostaql_jobs),
+        ("Khamsat", fetch_khamsat_requests),
+        ("Nafezly", fetch_nafezly_jobs),
+        ("Reddit", fetch_reddit_jobs),
+        ("Hacker News", fetch_hn_jobs),
+        ("RemoteOK", fetch_remoteok_jobs),
+        ("We Work Remotely", fetch_wwr_jobs),
+        ("Himalayas", fetch_himalayas_contract_jobs),
+    ]
     all_jobs = []
-    all_jobs.extend(fetch_mostaql_jobs())
-    all_jobs.extend(fetch_khamsat_requests())
-    all_jobs.extend(fetch_nafezly_jobs())
-    all_jobs.extend(fetch_reddit_jobs())
-    all_jobs.extend(fetch_hn_jobs())
-    all_jobs.extend(fetch_remoteok_jobs())
-    all_jobs.extend(fetch_wwr_jobs())
-    print(f"[FETCH] Total raw listings collected from 7 free sources: {len(all_jobs)}")
+    for source_name, fetcher in source_fetchers:
+        all_jobs.extend(poll_source(source_name, fetcher, source_state))
+    if not TEST_MODE:
+        save_source_poll_state(source_state)
+    print(f"[FETCH] Total listings collected from 8 public sources: {len(all_jobs)}")
 
     candidates, rejected_ids = prefilter_jobs(all_jobs, seen_set)
     print(f"[FILTER] Candidates ready for Gemini: {len(candidates)} | Rejected locally: {len(rejected_ids)}")
@@ -1035,38 +1225,9 @@ def main():
     scores = batch_score_jobs(client, light_models, candidates)
     print(f"[SCORING] Scored {len(scores)}/{len(candidates)} jobs in 1 batch call.")
 
-    alerts_sent = 0
-    processed_ids = list(rejected_ids)
-
-    for job in candidates:
-        processed_ids.append(job["id"])
-        if not has_time_budget(30.0):
-            break
-
-        info = scores.get(job["id"])
-        if not info:
-            if TEST_MODE:
-                info = {"score": 7, "language": job.get("lang", "en"), "reason": "معاينة تجريبية", "model": "test"}
-            else:
-                continue
-
-        sc = info["score"]
-        print(f"[EVAL] {job['id']} | Tier {job['priority_tier']} | {job['platform']} | Score={sc}/10 | {job['title'][:60]}")
-
-        should_send = (sc >= MIN_SCORE_TO_SEND) or TEST_MODE
-        if not should_send:
-            continue
-        if alerts_sent >= MAX_ALERTS_PER_RUN:
-            print(f"[GUARD] Reached MAX_ALERTS_PER_RUN ({MAX_ALERTS_PER_RUN}).")
-            break
-
-        content_pack = generate_proposal_and_plan(client, heavy_models, job, info)
-        if not content_pack:
-            print(f"[WRITER] Failed generating proposal/solver prompt for {job['id']}.")
-            continue
-
-        if send_discord_alert(job, info, content_pack):
-            alerts_sent += 1
+    processed_ids, alerts_sent = process_candidates(
+        client, heavy_models, candidates, scores, rejected_ids
+    )
 
     if TEST_MODE:
         print("[TEST_MODE] Completed safely without modifying seen_jobs.json.")

@@ -2,10 +2,8 @@ name: AI Freelance Sniper
 
 on:
   schedule:
-    # بتوقيت عمّان (UTC+3): 08:07–09:52 صباحاً و 20:07–00:52 مساءً (كل 15 دقيقة على :07,:22,:37,:52)
-    - cron: '7,22,37,52 5,6,17,18,19,20,21 * * *'
-    # نبضة منتصف الدوام: 13:37 ظهراً بتوقيت عمّان (بعيداً عن الشورتس :17 والوظائف :43 والكليبات :15)
-    - cron: '37 10 * * *'
+    # Poll all sources every 15 minutes, avoiding exact hour boundaries.
+    - cron: '7,22,37,52 * * * *'
   workflow_dispatch:
     inputs:
       test_mode:
@@ -51,15 +49,31 @@ jobs:
           INPUT_TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
         run: python sniper.py
 
-      - name: Commit updated seen_jobs.json (Live Runs Only)
-        if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.test_mode != 'true' }}
+      - name: Persist Gemini usage and live seen-job state
+        env:
+          INPUT_TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          if [[ -n $(git status --porcelain seen_jobs.json) ]]; then
-            git add seen_jobs.json
-            git commit -m "chore: update seen_jobs.json [skip ci]"
+
+          # Always persist Gemini calls, including manual TEST_MODE runs.
+          if [[ -f gemini_usage.json ]]; then
+            git add gemini_usage.json
+          fi
+
+          # Only live runs persist seen job IDs; test runs must not consume leads.
+          if [[ "$GITHUB_EVENT_NAME" != "workflow_dispatch" || "$INPUT_TEST_MODE" != "true" ]]; then
+            if [[ -f seen_jobs.json ]]; then
+              git add seen_jobs.json
+            fi
+            if [[ -f source_poll_state.json ]]; then
+              git add source_poll_state.json
+            fi
+          fi
+
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: persist Sniper state [skip ci]"
             git push
           else
-            echo "No changes to seen_jobs.json"
+            echo "No state changes to persist"
           fi
