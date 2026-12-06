@@ -997,13 +997,22 @@ def chunk_string(text: str, limit: int = 1850) -> list:
     return chunks
 
 
-def post_discord(webhook_url: str, payload: dict) -> bool:
+def post_discord(webhook_url: str, payload: dict, attachment: tuple = None) -> bool:
     if not webhook_url:
         print("[DISCORD] Webhook URL missing.")
         return False
     for attempt in range(2):
         try:
-            resp = requests.post(webhook_url, json=payload, timeout=15)
+            if attachment:
+                filename, file_bytes = attachment
+                resp = requests.post(
+                    webhook_url,
+                    data={"payload_json": json.dumps(payload, ensure_ascii=False)},
+                    files={"files[0]": (filename, file_bytes, "application/zip")},
+                    timeout=45,
+                )
+            else:
+                resp = requests.post(webhook_url, json=payload, timeout=15)
             if resp.status_code in (200, 204):
                 time.sleep(1.1)
                 return True
@@ -1030,110 +1039,73 @@ def send_discord_alert(job: dict, score_info: dict, content_pack: dict) -> bool:
     webhook = DISCORD_WEBHOOK_GOLD if is_gold else DISCORD_WEBHOOK_NORMAL
     color = 0xF59E0B if is_gold else 0x10B981
     tier_badge = TIER_BADGES.get(job["priority_tier"], "🎯 فرصة")
-    tier_icon = tier_badge.split()[0]
-
-    prefix = "🧪 [TEST] " if TEST_MODE else ""
-    title = f"{prefix}{tier_icon} ({score}/10) — {job['title']}"[:250]
-
+    title = f"{'🧪 [TEST] ' if TEST_MODE else ''}{tier_badge.split()[0]} ({score}/10) — {job['title']}"[:250]
+    proposal = content_pack["proposal"][:1800]
+    files = content_pack["deliverable_files"]
+    qa = content_pack["qa_checks"]
+    description = (
+        f"**العرض الجاهز للعميل:**\n{proposal}\n\n"
+        f"**ملف التسليم المرفق:** {content_pack['deliverable_filename']} "
+        f"({len(files)} ملف/ملفات)\n"
+        f"**فحوصات الجودة المسجلة:** {len(qa)}\n"
+        "راجع الملفات واختبرها قبل إرسالها للعميل."
+    )
     fields = [
         {"name": "مستوى الأولوية", "value": tier_badge[:1024], "inline": True},
         {"name": "المنصة", "value": str(job["platform"])[:1024], "inline": True},
         {"name": "الميزانية", "value": str(job["budget"])[:1024], "inline": True},
-        {"name": "التقييم / التسليم", "value": f"**{score}/10** | ⏱️ {content_pack['estimated_delivery']}"[:1024], "inline": True},
-        {"name": "سبب التقييم (100% AI-Solvable)", "value": (score_info.get("reason") or "قابل للحل الكامل عبر Gemini")[:1024], "inline": False},
+        {"name": "التقييم", "value": f"{score}/10 — قبول صارم فقط", "inline": True},
+        {"name": "سبب القبول", "value": str(score_info.get("reason", ""))[:1024], "inline": False},
+        {"name": "ملفات التسليم", "value": "\n".join(f"• {x['filename']}" for x in files)[:1024], "inline": False},
     ]
-
-    prop_clean = content_pack["proposal"].replace("```", "'''")
-    solver_clean = content_pack["gemini_solver_prompt"].replace("```", "'''")
-
-    prop_block = f"✍️ **العرض الجاهز للنسخ (Proposal):**\n```text\n{prop_clean}\n```"
-    solver_block = f"🤖 **برومبت الحل الفوري (انسخه في Gemini لتوليد التسليم كاملاً):**\n```text\n{solver_clean}\n```"
-    combined = f"{prop_block}\n\n{solver_block}"
-
-    # Respect all Discord limits: field <= 1024, desc <= 4096, total embed <= 6000, follow-up <= 1950
-    overhead = sum(len(f["name"]) + len(f["value"]) for f in fields) + len(title) + 180
-    safe_desc_max = min(3800, max(1200, 5600 - overhead))
-
-    followups = []
-    if len(combined) <= safe_desc_max:
-        embed_desc = combined
-    elif len(prop_block) <= safe_desc_max:
-        embed_desc = prop_block
-        solver_chunks = chunk_string(solver_clean, 1750)
-        for idx, ch in enumerate(solver_chunks, start=1):
-            hdr = (
-                f"🤖 **برومبت الحل الفوري (انسخه في Gemini لتوليد التسليم كاملاً) [{idx}/{len(solver_chunks)}]:**\n"
-                if len(solver_chunks) > 1
-                else "🤖 **برومبت الحل الفوري (انسخه في Gemini لتوليد التسليم كاملاً):**\n"
-            )
-            followups.append(f"{hdr}```text\n{ch}\n```"[:1950])
-    else:
-        embed_desc = "📌 **العرض وبرومبت الحل الفوري مُرسلان أدناه في مربعات كود مقسّمة تلقائياً:**"
-        for ch in chunk_string(prop_clean, 1750):
-            followups.append(f"✍️ **العرض الجاهز للنسخ (Proposal):**\n```text\n{ch}\n```"[:1950])
-        for ch in chunk_string(solver_clean, 1750):
-            followups.append(f"🤖 **برومبت الحل الفوري (انسخه في Gemini لتوليد التسليم كاملاً):**\n```text\n{ch}\n```"[:1950])
-
     embed = {
         "title": title,
         "url": job["url"],
-        "description": embed_desc[:4096],
+        "description": description[:4096],
         "color": color,
         "fields": fields,
-        "footer": {
-            "text": f"Score: {score_info.get('model')} | Solver: {content_pack.get('model')}"
-        },
+        "footer": {"text": f"Eligibility: strict 10/10 | Gemini: {content_pack.get('model')}"},
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
-
-    sent = post_discord(webhook, {"embeds": [embed]})
-    if not sent:
-        return False
-    followups_ok = True
-    for msg in followups:
-        if not post_discord(webhook, {"content": msg[:1950]}):
-            followups_ok = False
-    if followups_ok:
-        channel_lbl = "GOLD" if is_gold else "NORMAL"
-        print(f"[DISCORD] Sent {job['id']} (tier={job['priority_tier']}, score={score}) -> {channel_lbl}.")
-    else:
-        print(f"[DISCORD] Incomplete alert for {job['id']}; keeping it eligible for retry.")
-    return followups_ok
-
+    sent = post_discord(
+        webhook, {"embeds": [embed]},
+        attachment=(content_pack["deliverable_filename"], content_pack["deliverable_zip"])
+    )
+    if sent:
+        print(f"[DISCORD] Complete package delivered for {job['id']} -> {'GOLD' if is_gold else 'NORMAL'}.")
+    return sent
 
 
 def process_candidates(client, heavy_models: list, candidates: list, scores: dict, rejected_ids: list):
-    """Only persist candidates conclusively rejected or completely delivered."""
+    """Only mark explicitly rejected tasks or complete packaged deliveries as seen."""
     completed_ids = list(rejected_ids)
     alerts_sent = 0
     for job in candidates:
-        if not has_time_budget(30.0):
+        if not has_time_budget(45.0):
             break
         job_id = job["id"]
         info = scores.get(job_id)
         if not info:
-            if TEST_MODE:
-                info = {"score": 7, "language": job.get("lang", "en"),
-                        "reason": "معاينة تجريبية", "model": "test"}
-            else:
-                print(f"[EVAL] No valid score for {job_id}; keeping it eligible for retry.")
-                continue
-        score = info["score"]
-        if score < MIN_SCORE_TO_SEND and not TEST_MODE:
+            print(f"[EVAL] No complete eligibility result for {job_id}; retry later.")
+            continue
+        if info.get("eligible") is False or info.get("score", 0) < MIN_SCORE_TO_SEND:
             completed_ids.append(job_id)
+            continue
+        if not (info.get("eligible") is True and info.get("score") == 10):
+            print(f"[EVAL] {job_id} did not satisfy every strict gate; retry later.")
             continue
         if alerts_sent >= MAX_ALERTS_PER_RUN:
             print(f"[GUARD] Alert cap ({MAX_ALERTS_PER_RUN}); remaining jobs stay eligible.")
             break
-        pack = generate_proposal_and_plan(client, heavy_models, job, info)
+        pack = generate_complete_package(client, heavy_models, job, info)
         if not pack:
-            print(f"[WRITER] Failed for {job_id}; keeping it eligible for retry.")
+            print(f"[DELIVERABLE] No validated complete package for {job_id}; retry later.")
             continue
         if send_discord_alert(job, info, pack):
             alerts_sent += 1
             completed_ids.append(job_id)
         else:
-            print(f"[DISCORD] Incomplete delivery for {job_id}; keeping it eligible for retry.")
+            print(f"[DISCORD] Package attachment failed for {job_id}; retry later.")
     return completed_ids, alerts_sent
 
 
