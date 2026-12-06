@@ -138,6 +138,57 @@ def record_gemini_call() -> None:
         json.dump(payload, fh, indent=2)
 
 
+SOURCE_POLL_FILE = "source_poll_state.json"
+SOURCE_POLL_INTERVALS = {
+    "Mostaql": 15,
+    "Khamsat": 15,
+    "Nafezly": 15,
+    "Reddit": 30,
+    "Hacker News": 60,
+    "RemoteOK": 60,
+    "We Work Remotely": 60,
+    "Himalayas": 1440,
+}
+
+
+def load_source_poll_state() -> dict:
+    try:
+        with open(SOURCE_POLL_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        print(f"[SOURCES] Poll-state file unreadable; polling all sources: {exc}")
+        return {}
+
+
+def poll_source(name: str, fetcher, state: dict) -> list:
+    interval = SOURCE_POLL_INTERVALS[name]
+    now = datetime.now(timezone.utc)
+    if not TEST_MODE:
+        try:
+            last = datetime.fromisoformat(str(state.get(name, "")).replace("Z", "+00:00"))
+            age_minutes = (now - last).total_seconds() / 60
+            if age_minutes < interval:
+                print(f"[SOURCES] Skip {name}; last checked {age_minutes:.0f}m ago (interval {interval}m).")
+                return []
+        except (TypeError, ValueError):
+            pass
+    try:
+        jobs = fetcher()
+        state[name] = now.isoformat()
+        return jobs or []
+    except Exception as exc:
+        print(f"[SOURCES] {name} poll failed: {exc}")
+        return []
+
+
+def save_source_poll_state(state: dict) -> None:
+    with open(SOURCE_POLL_FILE, "w", encoding="utf-8") as fh:
+        json.dump(state, fh, indent=2)
+
+
 
 def time_remaining() -> float:
     return MAX_RUNTIME_SECONDS - (time.monotonic() - START_MONO)
@@ -793,7 +844,7 @@ def prefilter_jobs(jobs: list, seen_set: set) -> tuple:
         enriched["keyword_hits"] = hits
         candidates.append(enriched)
     candidates.sort(key=lambda j: (j["priority_tier"], -j["keyword_hits"]))
-    return candidates[:MAX_BATCH_SIZE], ([] if TEST_MODE else rejected_ids)
+    return candidates[:3 if TEST_MODE else MAX_BATCH_SIZE], ([] if TEST_MODE else rejected_ids)
 
 
 # ==============================================================================
@@ -1134,17 +1185,24 @@ def main():
     seen_set = set(seen_list)
     print(f"[STATE] Loaded {len(seen_set)} seen IDs.")
 
-    # Poll all 8 free sources (isolated per-source error handling)
+    # Poll each public source at its own interval to avoid unnecessary requests.
+    source_state = load_source_poll_state()
+    source_fetchers = [
+        ("Mostaql", fetch_mostaql_jobs),
+        ("Khamsat", fetch_khamsat_requests),
+        ("Nafezly", fetch_nafezly_jobs),
+        ("Reddit", fetch_reddit_jobs),
+        ("Hacker News", fetch_hn_jobs),
+        ("RemoteOK", fetch_remoteok_jobs),
+        ("We Work Remotely", fetch_wwr_jobs),
+        ("Himalayas", fetch_himalayas_contract_jobs),
+    ]
     all_jobs = []
-    all_jobs.extend(fetch_mostaql_jobs())
-    all_jobs.extend(fetch_khamsat_requests())
-    all_jobs.extend(fetch_nafezly_jobs())
-    all_jobs.extend(fetch_reddit_jobs())
-    all_jobs.extend(fetch_hn_jobs())
-    all_jobs.extend(fetch_remoteok_jobs())
-    all_jobs.extend(fetch_wwr_jobs())
-    all_jobs.extend(fetch_himalayas_contract_jobs())
-    print(f"[FETCH] Total raw listings collected from 8 free sources: {len(all_jobs)}")
+    for source_name, fetcher in source_fetchers:
+        all_jobs.extend(poll_source(source_name, fetcher, source_state))
+    if not TEST_MODE:
+        save_source_poll_state(source_state)
+    print(f"[FETCH] Total listings collected from 8 public sources: {len(all_jobs)}")
 
     candidates, rejected_ids = prefilter_jobs(all_jobs, seen_set)
     print(f"[FILTER] Candidates ready for Gemini: {len(candidates)} | Rejected locally: {len(rejected_ids)}")
