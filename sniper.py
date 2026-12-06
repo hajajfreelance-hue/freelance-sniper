@@ -848,56 +848,132 @@ Jobs:
     return scores
 
 
-def generate_proposal_and_plan(client: genai.Client, heavy_models: list, job: dict, score_info: dict):
+ALLOWED_DELIVERABLE_EXTENSIONS = {
+    ".py", ".sql", ".md", ".txt", ".json", ".csv", ".html", ".css",
+    ".js", ".ts", ".xml", ".yaml", ".yml", ".bas", ".vba", ".dax",
+    ".ps1", ".sh", ".r", ".ipynb",
+}
+PLACEHOLDER_PATTERN = re.compile(
+    r"(?i)(TODO|TBD|FIXME|YOUR_API_KEY|INSERT_YOUR|REPLACE_ME|<your_[^>]+>|\[CLIENT TO PROVIDE\])"
+)
+
+
+def build_deliverable_zip(files: list, readme: str, qa_checks: list) -> tuple:
+    if not isinstance(files, list) or not 1 <= len(files) <= 8:
+        return None, "Invalid deliverable file count"
+    total = 0
+    normalized = []
+    for item in files:
+        if not isinstance(item, dict):
+            return None, "Invalid file record"
+        filename = str(item.get("filename", "")).strip()
+        content = item.get("content")
+        if (not filename or filename != os.path.basename(filename)
+                or filename in {".", ".."} or "/" in filename or "\\" in filename):
+            return None, "Unsafe filename"
+        ext = os.path.splitext(filename)[1].lower()
+        if ext not in ALLOWED_DELIVERABLE_EXTENSIONS:
+            return None, f"Unsupported extension: {ext}"
+        if not isinstance(content, str) or not content.strip():
+            return None, f"Empty file: {filename}"
+        encoded = content.encode("utf-8")
+        total += len(encoded)
+        if len(encoded) > 80000 or total > 180000:
+            return None, "Deliverable exceeds size limit"
+        if PLACEHOLDER_PATTERN.search(content):
+            return None, f"Placeholder detected in {filename}"
+        if ext == ".py":
+            try:
+                ast.parse(content)
+            except SyntaxError as exc:
+                return None, f"Python syntax error in {filename}: {exc}"
+        if ext == ".json":
+            try:
+                json.loads(content)
+            except json.JSONDecodeError as exc:
+                return None, f"Invalid JSON in {filename}: {exc}"
+        normalized.append((filename, content))
+    if len({name.lower() for name, _ in normalized}) != len(normalized):
+        return None, "Duplicate filenames"
+    if not isinstance(readme, str) or len(readme.strip()) < 80:
+        return None, "Incomplete README"
+    if not isinstance(qa_checks, list) or len(qa_checks) < 2:
+        return None, "Insufficient QA checks"
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("README.md", readme)
+        for filename, content in normalized:
+            archive.writestr(filename, content)
+        archive.writestr("QUALITY_CHECKS.md", "\n".join(
+            f"- {str(check).strip()}" for check in qa_checks if str(check).strip()
+        ))
+    return buffer.getvalue(), None
+
+
+def generate_complete_package(client: genai.Client, heavy_models: list, job: dict, score_info: dict):
     lang = score_info.get("language") or job.get("lang") or "en"
     lang_rule = (
-        "Write `proposal` in crisp, natural, practical business Arabic (NO stiff openings like 'تحية طيبة وبعد' or 'أتمنى أن تكون بخير')."
+        "Write the proposal in natural, concise business Arabic."
         if lang.startswith("ar")
-        else "Write `proposal` in sharp, direct business English (ZERO robotic clichés like 'I hope this finds you well' or 'Dear client')."
+        else "Write the proposal in natural, concise business English."
     )
+    prompt = f"""Create the actual complete client deliverable NOW. Do not create a plan or a prompt for another AI.
 
-    prompt = f"""You are preparing two ready-to-use assets for a "100% AI-Solvable Delivery" freelancer (Industrial Engineer specializing in Python Automation, Web Scraping, Excel VBA/Formulas, Power BI DAX/SQL, and Data Cleaning):
+The job has passed a strict gate: it is a one-off digital project, all required inputs are present in the listing, and Gemini should be able to complete it without client follow-up or external access.
 
-Job:
-- Tier: {TIER_BADGES.get(job['priority_tier'], '')}
-- Platform: {job['platform']}
-- Title: {job['title']}
-- Budget: {job['budget']}
-- Description:
+JOB:
+Platform: {job['platform']}
+Title: {job['title']}
+Budget: {job['budget']}
+Full description:
 {job['description']}
 
-Asset 1 (`proposal`):
-- {lang_rule}
-- Ultra-human, direct diagnostic message (4 to 6 short sentences, under 125 words).
-- Jump straight into solving the client's exact technical requirement in sentence 1.
-- Mention exact concrete technical approach (Python/VBA/DAX/SQL/Scraping) and fast turnaround.
-- End with 1 short, smart clarifying question to invite a reply.
-
-Asset 2 (`gemini_solver_prompt`):
-- Write this ALWAYS in precise technical English.
-- This is a COMPLETE, self-contained engineering prompt the user will copy-paste directly into a fresh Gemini chat the moment the client accepts.
-- It must instruct Gemini to produce the 100% finished, runnable deliverable with ZERO placeholders (complete Python script, full VBA module, exact Excel formulas, DAX/SQL queries, setup/usage instructions, and error handling).
-- Explicitly include instructions on how Gemini should ingest and adapt to any client sample file, CSV/Excel schema, URL, or credentials placeholder when the user attaches it.
-
-Asset 3 (`estimated_delivery`):
-- Very short delivery time estimate (e.g. "1-2 hours" or "2-4 hours").
-
-Return ONLY valid JSON:
+Return ONLY valid JSON with this schema:
 {{
-  "proposal": "...",
-  "gemini_solver_prompt": "...",
-  "estimated_delivery": "1-2 hours"
+  "proposal": "A concise, truthful proposal of 3-5 sentences. Do not claim credentials or past experience not supplied.",
+  "readme": "A complete client-facing README with purpose, files, prerequisites, exact setup and usage instructions, and limitations. No placeholders.",
+  "deliverable_files": [
+    {{"filename": "solution.py", "content": "FULL COMPLETE FILE CONTENT"}}
+  ],
+  "qa_checks": ["Specific checks actually performed on the generated content"],
+  "estimated_delivery": "realistic short estimate",
+  "limitations": []
 }}
+
+DELIVERABLE RULES:
+- Generate every file needed to satisfy the posted requirements, not a skeleton, sample, outline, pseudocode, tutorial, or starter template.
+- No TODO/TBD/FIXME, no placeholder credentials, no fake sample results, no invented access, and no hidden dependency on missing client files.
+- Include robust error handling and exact run instructions where relevant.
+- If the post asks for data analysis, only use data actually supplied in the post; if data is missing, refuse by returning an empty deliverable_files array and explain why.
+- Keep files text-based and self-contained. List all third-party packages and exact installation commands in README.
+- QA checks must be truthful; do not claim code was executed unless it was actually executed. State static checks separately.
+- If the requested work cannot genuinely be completed from the post alone, return empty deliverable_files and explain why in limitations.
+- {lang_rule}
 """
-    parsed, used_model = call_gemini_json(client, heavy_models, "HEAVY", prompt)
-    if isinstance(parsed, dict) and parsed.get("proposal") and parsed.get("gemini_solver_prompt"):
-        return {
-            "proposal": str(parsed["proposal"]).strip(),
-            "gemini_solver_prompt": str(parsed["gemini_solver_prompt"]).strip(),
-            "estimated_delivery": str(parsed.get("estimated_delivery", "1-3 hours")).strip(),
-            "model": used_model or "unknown",
-        }
-    return None
+    parsed, used_model = call_gemini_json(client, heavy_models, "COMPLETE-DELIVERABLE", prompt)
+    if not isinstance(parsed, dict) or not parsed.get("proposal"):
+        return None
+    zip_bytes, error = build_deliverable_zip(
+        parsed.get("deliverable_files"), parsed.get("readme", ""), parsed.get("qa_checks", [])
+    )
+    if error:
+        print(f"[DELIVERABLE] Package rejected: {error}")
+        return None
+    limitations = parsed.get("limitations", [])
+    if limitations:
+        print(f"[DELIVERABLE] Model reported limitations: {limitations}")
+        return None
+    files = parsed.get("deliverable_files", [])
+    return {
+        "proposal": str(parsed["proposal"]).strip(),
+        "readme": str(parsed["readme"]).strip(),
+        "qa_checks": [str(x).strip() for x in parsed["qa_checks"]],
+        "deliverable_files": files,
+        "deliverable_zip": zip_bytes,
+        "deliverable_filename": f"deliverable-{job['id']}.zip",
+        "estimated_delivery": str(parsed.get("estimated_delivery", "Needs review")).strip(),
+        "model": used_model or "unknown",
+    }
 
 
 # ==============================================================================
