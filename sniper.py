@@ -897,14 +897,16 @@ def build_deliverable_zip(files: list, readme: str, qa_checks: list) -> tuple:
         return None, "Duplicate filenames"
     if not isinstance(readme, str) or len(readme.strip()) < 80:
         return None, "Incomplete README"
+    if PLACEHOLDER_PATTERN.search(readme):
+        return None, "Placeholder detected in README"
     if not isinstance(qa_checks, list) or len(qa_checks) < 2:
-        return None, "Insufficient QA checks"
+        return None, "Insufficient QA checklist"
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("README.md", readme)
         for filename, content in normalized:
             archive.writestr(filename, content)
-        archive.writestr("QUALITY_CHECKS.md", "\n".join(
+        archive.writestr("QUALITY_CHECKS.md", "# QA checklist\n\nThese are suggested checks, not proof of execution. A human must run and verify the deliverable before client handoff.\n\n" + "\n".join(
             f"- {str(check).strip()}" for check in qa_checks if str(check).strip()
         ))
     return buffer.getvalue(), None
@@ -1036,7 +1038,7 @@ def post_discord(webhook_url: str, payload: dict, attachment: tuple = None) -> b
 def send_discord_alert(job: dict, score_info: dict, content_pack: dict) -> bool:
     score = score_info["score"]
     is_gold = score >= GOLD_SCORE_THRESHOLD
-    webhook = DISCORD_WEBHOOK_GOLD if is_gold else DISCORD_WEBHOOK_NORMAL
+    webhook = (DISCORD_WEBHOOK_GOLD or DISCORD_WEBHOOK_NORMAL) if is_gold else (DISCORD_WEBHOOK_NORMAL or DISCORD_WEBHOOK_GOLD)
     color = 0xF59E0B if is_gold else 0x10B981
     tier_badge = TIER_BADGES.get(job["priority_tier"], "🎯 فرصة")
     title = f"{'🧪 [TEST] ' if TEST_MODE else ''}{tier_badge.split()[0]} ({score}/10) — {job['title']}"[:250]
