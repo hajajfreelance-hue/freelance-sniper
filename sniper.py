@@ -25,7 +25,11 @@ MAX_RUNTIME_SECONDS = 480
 MAX_BATCH_SIZE = 10
 MAX_ALERTS_PER_RUN = 2
 MAX_GEMINI_CALLS_PER_RUN = 3
+MAX_GEMINI_CALLS_PER_DAY = 20
+GEMINI_USAGE_FILE = "gemini_usage.json"
 GEMINI_CALLS_THIS_RUN = 0
+GEMINI_CALLS_TODAY = 0
+GEMINI_USAGE_DATE = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 MAX_SEEN_CAP = 1500
 MIN_SCORE_TO_SEND = 7
 GOLD_SCORE_THRESHOLD = 9
@@ -100,6 +104,33 @@ EXCLUDE_KEYWORDS = [
     "عمل مكتبي حضوري", "توصيل طلبات", "مبيعات ميدانية", "تصميم معماري",
     "ديكور داخلي", "مكالمات مبيعات",
 ]
+
+
+
+def load_gemini_usage() -> None:
+    global GEMINI_CALLS_TODAY, GEMINI_USAGE_DATE
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    GEMINI_USAGE_DATE = today
+    GEMINI_CALLS_TODAY = 0
+    try:
+        with open(GEMINI_USAGE_FILE, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if data.get("date") == today:
+            GEMINI_CALLS_TODAY = max(0, int(data.get("calls", 0)))
+    except FileNotFoundError:
+        pass
+    except Exception as exc:
+        print(f"[GEMINI] Usage ledger unreadable; starting at zero: {exc}")
+
+
+def record_gemini_call() -> None:
+    global GEMINI_CALLS_TODAY
+    GEMINI_CALLS_TODAY += 1
+    payload = {"date": GEMINI_USAGE_DATE, "calls": GEMINI_CALLS_TODAY,
+               "daily_limit": MAX_GEMINI_CALLS_PER_DAY}
+    with open(GEMINI_USAGE_FILE, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, indent=2)
+
 
 
 def time_remaining() -> float:
@@ -245,9 +276,13 @@ def call_gemini_json(client: genai.Client, models: list, tier_label: str, prompt
         if GEMINI_CALLS_THIS_RUN >= MAX_GEMINI_CALLS_PER_RUN:
             print(f"[GEMINI] Per-run call cap ({MAX_GEMINI_CALLS_PER_RUN}) reached.")
             return None, None
+        if GEMINI_CALLS_TODAY >= MAX_GEMINI_CALLS_PER_DAY:
+            print(f"[GEMINI] Daily call cap ({MAX_GEMINI_CALLS_PER_DAY}) reached; waiting for UTC reset.")
+            return None, None
         for attempt in range(2):
             try:
                 GEMINI_CALLS_THIS_RUN += 1
+                record_gemini_call()
                 response = client.models.generate_content(model=model_name, contents=prompt)
                 parsed = extract_json_robust(getattr(response, "text", "") or "")
                 if parsed is not None:
@@ -1054,6 +1089,8 @@ def main():
         print("[ERROR] Discord webhook secrets are missing.")
         sys.exit(1)
 
+    load_gemini_usage()
+    print(f"[GEMINI] Daily usage: {GEMINI_CALLS_TODAY}/{MAX_GEMINI_CALLS_PER_DAY} calls (UTC).")
     seen_list = load_seen_ids()
     seen_set = set(seen_list)
     print(f"[STATE] Loaded {len(seen_set)} seen IDs.")
