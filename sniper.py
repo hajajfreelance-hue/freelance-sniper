@@ -942,12 +942,19 @@ def send_discord_alert(job: dict, score_info: dict, content_pack: dict) -> bool:
     }
 
     sent = post_discord(webhook, {"embeds": [embed]})
-    if sent:
-        for msg in followups:
-            post_discord(webhook, {"content": msg[:1950]})
+    if not sent:
+        return False
+    followups_ok = True
+    for msg in followups:
+        if not post_discord(webhook, {"content": msg[:1950]}):
+            followups_ok = False
+    if followups_ok:
         channel_lbl = "GOLD" if is_gold else "NORMAL"
         print(f"[DISCORD] Sent {job['id']} (tier={job['priority_tier']}, score={score}) -> {channel_lbl}.")
-    return sent
+    else:
+        print(f"[DISCORD] Incomplete alert for {job['id']}; keeping it eligible for retry.")
+    return followups_ok
+
 
 
 # ==============================================================================
