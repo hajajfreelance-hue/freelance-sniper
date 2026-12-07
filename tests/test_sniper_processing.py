@@ -169,5 +169,56 @@ class ProcessCandidatesTests(unittest.TestCase):
         self.assertEqual(sent, 0)
 
 
+class RecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.job = {"id": "remote-1", "platform": "RemoteOK", "priority_tier": 3,
+                    "title": "Python data automation", "url": "https://example.com",
+                    "description": "Build a Python data cleanup script", "budget": "Contract"}
+
+    @patch.object(sniper, "TEST_MODE", False)
+    def test_contract_metadata_reaches_gemini(self):
+        candidates, rejected = sniper.prefilter_jobs([self.job], set())
+        self.assertEqual([j["id"] for j in candidates], ["remote-1"])
+        self.assertEqual(rejected, [])
+
+    @patch.object(sniper, "TEST_MODE", False)
+    def test_permanent_and_part_time_roles_rejected(self):
+        for title in ("Permanent full-time Python role", "Part-time Python role"):
+            candidates, rejected = sniper.prefilter_jobs([dict(self.job, title=title)], set())
+            self.assertEqual(candidates, [])
+            self.assertEqual(rejected, ["remote-1"])
+
+    @patch.object(sniper, "TEST_MODE", False)
+    def test_counts_reconcile_and_duplicates_not_scored(self):
+        diagnostics = {}
+        jobs = [self.job, self.job, dict(self.job, id="old"),
+                dict(self.job, id="wrong", budget="Unknown")]
+        candidates, rejected = sniper.prefilter_jobs(jobs, {"old"}, diagnostics)
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(rejected, ["wrong"])
+        self.assertEqual(diagnostics["seen"], 1)
+        self.assertEqual(diagnostics["duplicate_in_run"], 1)
+        self.assertEqual(diagnostics["raw"], sum(v for k,v in diagnostics.items() if k != "raw"))
+
+    @patch.object(sniper, "TEST_MODE", False)
+    def test_source_health_distinguishes_empty_and_degraded(self):
+        state = {}
+        def degraded():
+            sniper.SOURCE_ERRORS.append("HTTP 429")
+            return []
+        sniper.poll_source("Reddit", degraded, state)
+        self.assertEqual(sniper.SOURCE_HEALTH["Reddit"]["status"], "degraded")
+        sniper.poll_source("RemoteOK", lambda: [], state)
+        self.assertEqual(sniper.SOURCE_HEALTH["RemoteOK"]["status"], "empty")
+        sniper.poll_source("RemoteOK", lambda: [], state)
+        self.assertEqual(sniper.SOURCE_HEALTH["RemoteOK"]["status"], "skipped_interval")
+
+    def test_reserved_zip_name_rejected(self):
+        data, error = sniper.build_deliverable_zip(
+            [{"filename": "README.md", "content": "duplicate"}], "Details " * 20, ["a", "b"])
+        self.assertIsNone(data)
+        self.assertIn("Reserved", error)
+
+
 if __name__ == "__main__":
     unittest.main()

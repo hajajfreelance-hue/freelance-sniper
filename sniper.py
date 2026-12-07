@@ -163,7 +163,12 @@ def load_source_poll_state() -> dict:
         return {}
 
 
+SOURCE_HEALTH = {}
+SOURCE_ERRORS = []
+
+
 def poll_source(name: str, fetcher, state: dict) -> list:
+    SOURCE_ERRORS.clear()
     interval = SOURCE_POLL_INTERVALS[name]
     now = datetime.now(timezone.utc)
     if not TEST_MODE:
@@ -172,15 +177,19 @@ def poll_source(name: str, fetcher, state: dict) -> list:
             age_minutes = (now - last).total_seconds() / 60
             if age_minutes < interval:
                 print(f"[SOURCES] Skip {name}; last checked {age_minutes:.0f}m ago (interval {interval}m).")
+                SOURCE_HEALTH[name] = {"status": "skipped_interval", "count": 0}
                 return []
         except (TypeError, ValueError):
             pass
     try:
-        jobs = fetcher()
+        jobs = fetcher() or []
         state[name] = now.isoformat()
-        return jobs or []
+        status = ("partial" if jobs else "degraded") if SOURCE_ERRORS else ("ok" if jobs else "empty")
+        SOURCE_HEALTH[name] = {"status": status, "count": len(jobs), "errors": list(SOURCE_ERRORS)}
+        return jobs
     except Exception as exc:
-        print(f"[SOURCES] {name} poll failed: {exc}")
+        SOURCE_HEALTH[name] = {"status": "failed", "count": 0, "errors": [type(exc).__name__]}
+        print(f"[SOURCES] {name} poll failed: {type(exc).__name__}")
         return []
 
 
@@ -381,6 +390,7 @@ def fetch_mostaql_jobs() -> list:
 
     for url in urls:
         if not has_time_budget(45.0):
+            SOURCE_ERRORS.append("runtime_budget")
             break
         try:
             resp = cffi_requests.get(
@@ -391,6 +401,7 @@ def fetch_mostaql_jobs() -> list:
             )
             body_low = resp.text.lower()
             if resp.status_code != 200 or "just a moment" in body_low or "cf-browser-verification" in body_low:
+                SOURCE_ERRORS.append(f"HTTP {resp.status_code}")
                 print(f"[TIER 1] Mostaql Cloudflare/HTTP {resp.status_code} on {url}; skipping gracefully.")
                 continue
 
@@ -430,6 +441,7 @@ def fetch_mostaql_jobs() -> list:
                     "lang": "ar",
                 }
         except Exception as exc:
+            SOURCE_ERRORS.append(type(exc).__name__)
             print(f"[TIER 1] Mostaql error on {url}: {exc}")
 
     jobs = list(found.values())
@@ -451,6 +463,7 @@ def fetch_khamsat_requests() -> list:
         )
         body_low = resp.text.lower()
         if resp.status_code != 200 or "just a moment" in body_low or "cf-browser-verification" in body_low:
+            SOURCE_ERRORS.append(f"HTTP {resp.status_code}")
             print(f"[TIER 1] Khamsat blocked/HTTP {resp.status_code}; skipping gracefully.")
             return []
 
@@ -487,6 +500,7 @@ def fetch_khamsat_requests() -> list:
                 "lang": "ar",
             }
     except Exception as exc:
+        SOURCE_ERRORS.append(type(exc).__name__)
         print(f"[TIER 1] Khamsat error: {exc}")
 
     jobs = list(found.values())
@@ -508,6 +522,7 @@ def fetch_nafezly_jobs() -> list:
         )
         body_low = resp.text.lower()
         if resp.status_code != 200 or "just a moment" in body_low or "cf-browser-verification" in body_low:
+            SOURCE_ERRORS.append(f"HTTP {resp.status_code}")
             print(f"[TIER 1] Nafezly blocked/HTTP {resp.status_code}; skipping gracefully.")
             return []
 
@@ -552,6 +567,7 @@ def fetch_nafezly_jobs() -> list:
                 "lang": "ar",
             }
     except Exception as exc:
+        SOURCE_ERRORS.append(type(exc).__name__)
         print(f"[TIER 1] Nafezly error: {exc}")
 
     jobs = list(found.values())
@@ -574,10 +590,12 @@ def fetch_reddit_jobs() -> list:
 
     for sub, feed_url, require_tag in feeds:
         if not has_time_budget(40.0):
+            SOURCE_ERRORS.append("runtime_budget")
             break
         try:
             resp = requests.get(feed_url, headers=headers, timeout=15)
             if resp.status_code != 200:
+                SOURCE_ERRORS.append(f"HTTP {resp.status_code}")
                 print(f"[TIER 2] Reddit {sub} HTTP {resp.status_code}; skipping.")
                 continue
             parsed = feedparser.parse(resp.content)
@@ -614,6 +632,7 @@ def fetch_reddit_jobs() -> list:
                     "lang": "en",
                 }
         except Exception as exc:
+            SOURCE_ERRORS.append(type(exc).__name__)
             print(f"[TIER 2] Reddit {sub} warning: {exc}")
 
     jobs = list(found.values())
@@ -630,6 +649,7 @@ def fetch_hn_jobs() -> list:
     try:
         resp = requests.get(url, headers=headers, timeout=15)
         if resp.status_code != 200:
+            SOURCE_ERRORS.append(f"HTTP {resp.status_code}")
             print(f"[TIER 2] HN RSS HTTP {resp.status_code}; skipping.")
             return []
         parsed = feedparser.parse(resp.content)
@@ -652,6 +672,7 @@ def fetch_hn_jobs() -> list:
                 "lang": "en",
             }
     except Exception as exc:
+        SOURCE_ERRORS.append(type(exc).__name__)
         print(f"[TIER 2] HN RSS warning: {exc}")
 
     jobs = list(found.values())
@@ -668,6 +689,7 @@ def fetch_remoteok_jobs() -> list:
     try:
         resp = requests.get(url, headers=headers, timeout=15)
         if resp.status_code != 200:
+            SOURCE_ERRORS.append(f"HTTP {resp.status_code}")
             print(f"[TIER 3] RemoteOK HTTP {resp.status_code}; skipping.")
             return []
         items = resp.json()
@@ -711,6 +733,7 @@ def fetch_remoteok_jobs() -> list:
                 "lang": "en",
             }
     except Exception as exc:
+        SOURCE_ERRORS.append(type(exc).__name__)
         print(f"[TIER 3] RemoteOK warning: {exc}")
 
     jobs = list(found.values())
@@ -729,6 +752,7 @@ def fetch_himalayas_contract_jobs() -> list:
     try:
         resp = requests.get(url, headers=headers, timeout=15)
         if resp.status_code != 200:
+            SOURCE_ERRORS.append(f"HTTP {resp.status_code}")
             print(f"[TIER 3] Himalayas RSS HTTP {resp.status_code}; skipping.")
             return []
         parsed = feedparser.parse(resp.content)
@@ -756,6 +780,7 @@ def fetch_himalayas_contract_jobs() -> list:
                 "lang": "en",
             }
     except Exception as exc:
+        SOURCE_ERRORS.append(type(exc).__name__)
         print(f"[TIER 3] Himalayas RSS warning: {exc}")
     jobs = list(found.values())
     print(f"[TIER 3] Himalayas collected {len(jobs)} contract-like listings.")
@@ -775,10 +800,12 @@ def fetch_wwr_jobs() -> list:
 
     for label, feed_url in feeds:
         if not has_time_budget(40.0):
+            SOURCE_ERRORS.append("runtime_budget")
             break
         try:
             resp = requests.get(feed_url, headers=headers, timeout=15)
             if resp.status_code != 200:
+                SOURCE_ERRORS.append(f"HTTP {resp.status_code}")
                 print(f"[TIER 3] {label} HTTP {resp.status_code}; skipping.")
                 continue
             parsed = feedparser.parse(resp.content)
@@ -806,6 +833,7 @@ def fetch_wwr_jobs() -> list:
                     "lang": "en",
                 }
         except Exception as exc:
+            SOURCE_ERRORS.append(type(exc).__name__)
             print(f"[TIER 3] {label} warning: {exc}")
 
     jobs = list(found.values())
@@ -816,35 +844,54 @@ def fetch_wwr_jobs() -> list:
 # ==============================================================================
 # 7. Zero-Cost Local Pre-Filter & Priority Sorting
 # ==============================================================================
-def prefilter_jobs(jobs: list, seen_set: set) -> tuple:
+def prefilter_jobs(jobs: list, seen_set: set, diagnostics=None) -> tuple:
     candidates = []
     rejected_ids = []
+    counts = {"raw": len(jobs), "seen": 0, "duplicate_in_run": 0,
+              "excluded": 0, "not_project": 0, "no_niche": 0,
+              "deferred": 0, "selected": 0}
+    current_ids = set()
     project_board_markers = ("mostaql", "khamsat", "nafezly", "reddit")
-    project_terms = ("freelance", "freelancer", "project-based", "project based",
-                     "fixed-price", "fixed price", "one-off", "one off", "gig",
-                     "small project", "single project", "contract work")
+    project_pattern = re.compile(
+        r"\b(?:freelance|freelancer|project[- ]based|fixed[- ]price|one[- ]off|gig|"
+        r"small project|single project|contract|contractor|temporary|short[- ]term)\b"
+    )
     for job in jobs:
         jid = job["id"]
+        if jid in current_ids:
+            counts["duplicate_in_run"] += 1
+            continue
+        current_ids.add(jid)
         if not TEST_MODE and jid in seen_set:
+            counts["seen"] += 1
             continue
         blob = f"{job['title']} {job['description']}".lower()
+        metadata = f"{blob} {job.get('budget', '')}".lower()
         platform = str(job.get("platform", "")).lower()
-        if any(bad in blob for bad in EXCLUDE_KEYWORDS):
+        if any(bad in metadata for bad in EXCLUDE_KEYWORDS) or re.search(r"\bpart[- ]time\b", metadata):
+            counts["excluded"] += 1
             rejected_ids.append(jid)
             continue
         if not any(marker in platform for marker in project_board_markers):
-            if not any(term in blob for term in project_terms):
+            if not project_pattern.search(metadata):
+                counts["not_project"] += 1
                 rejected_ids.append(jid)
                 continue
         hits = sum(1 for kw in STRONG_NICHE_KEYWORDS if kw in blob)
         if hits < 1:
+            counts["no_niche"] += 1
             rejected_ids.append(jid)
             continue
         enriched = dict(job)
         enriched["keyword_hits"] = hits
         candidates.append(enriched)
     candidates.sort(key=lambda j: (j["priority_tier"], -j["keyword_hits"]))
-    return candidates[:3 if TEST_MODE else MAX_BATCH_SIZE], ([] if TEST_MODE else rejected_ids)
+    selected = candidates[:3 if TEST_MODE else MAX_BATCH_SIZE]
+    counts["selected"] = len(selected)
+    counts["deferred"] = len(candidates) - len(selected)
+    if diagnostics is not None:
+        diagnostics.update(counts)
+    return selected, ([] if TEST_MODE else rejected_ids)
 
 
 # ==============================================================================
@@ -852,7 +899,7 @@ def prefilter_jobs(jobs: list, seen_set: set) -> tuple:
 # ==============================================================================
 def batch_score_jobs(client: genai.Client, light_models: list, candidates: list) -> dict:
     compact = [{"id": j["id"], "platform": j["platform"], "title": j["title"],
-                "budget": j["budget"], "description": j["description"][:1400]} for j in candidates]
+                "budget": j["budget"], "description": j["description"]} for j in candidates]
     prompt = f"""You are a strict gatekeeper for a freelancer who will personally deliver finished work to paying clients.
 
 ACCEPT ONLY a clearly scoped one-off digital project that Gemini can complete NOW using ONLY information in the listing.
@@ -944,6 +991,8 @@ def build_deliverable_zip(files: list, readme: str, qa_checks: list) -> tuple:
             except json.JSONDecodeError as exc:
                 return None, f"Invalid JSON in {filename}: {exc}"
         normalized.append((filename, content))
+    if any(name.lower() in {"readme.md", "quality_checks.md"} for name, _ in normalized):
+        return None, "Reserved package filename"
     if len({name.lower() for name, _ in normalized}) != len(normalized):
         return None, "Duplicate filenames"
     if not isinstance(readme, str) or len(readme.strip()) < 80:
@@ -1078,10 +1127,10 @@ def post_discord(webhook_url: str, payload: dict, attachment: tuple = None) -> b
                 print(f"[DISCORD] Rate limited (429); sleeping {wait_s:.1f}s...")
                 time.sleep(wait_s)
                 continue
-            print(f"[DISCORD] HTTP {resp.status_code}: {resp.text[:250]}")
+            print(f"[DISCORD] HTTP {resp.status_code}")
             return False
         except Exception as exc:
-            print(f"[DISCORD] Request error (attempt {attempt + 1}): {exc}")
+            print(f"[DISCORD] Request error (attempt {attempt + 1}): {type(exc).__name__}")
             time.sleep(1.5)
     return False
 
@@ -1198,21 +1247,23 @@ def main():
         ("Himalayas", fetch_himalayas_contract_jobs),
     ]
     all_jobs = []
+    SOURCE_HEALTH.clear()
     for source_name, fetcher in source_fetchers:
         all_jobs.extend(poll_source(source_name, fetcher, source_state))
     if not TEST_MODE:
         save_source_poll_state(source_state)
     print(f"[FETCH] Total listings collected from 8 public sources: {len(all_jobs)}")
 
-    candidates, rejected_ids = prefilter_jobs(all_jobs, seen_set)
+    print("[SOURCE_HEALTH] " + json.dumps(SOURCE_HEALTH, ensure_ascii=False, sort_keys=True))
+    diagnostics = {}
+    candidates, rejected_ids = prefilter_jobs(all_jobs, seen_set, diagnostics)
+    print("[FILTER_DIAGNOSTICS] " + json.dumps(diagnostics, sort_keys=True))
     print(f"[FILTER] Candidates ready for Gemini: {len(candidates)} | Rejected locally: {len(rejected_ids)}")
 
     # Zero-Call Guard: exit cleanly with ZERO Gemini calls if no candidates
     if not candidates:
         print("[ZERO-CALL GUARD] 0 candidates -> Exiting cleanly with 0 Gemini API calls.")
-        if not TEST_MODE and rejected_ids:
-            seen_list.extend(rejected_ids)
-            save_seen_ids(seen_list)
+        # Local rejections are cheap to re-evaluate; never mix into terminal state.
         return
 
     # Lazy Gemini Client & Dynamic Model Discovery
@@ -1226,7 +1277,7 @@ def main():
     print(f"[SCORING] Scored {len(scores)}/{len(candidates)} jobs in 1 batch call.")
 
     processed_ids, alerts_sent = process_candidates(
-        client, heavy_models, candidates, scores, rejected_ids
+        client, heavy_models, candidates, scores, []
     )
 
     if TEST_MODE:
