@@ -45,6 +45,27 @@ class StrictEligibilityTests(unittest.TestCase):
         self.assertLess(result["job-2"]["score"], 10)
 
 
+class LocalPrefilterTests(unittest.TestCase):
+    def setUp(self):
+        self.base = {
+            "id": "remote-1", "platform": "RemoteOK", "priority_tier": 3,
+            "title": "Python data automation", "url": "https://example.com",
+            "description": "Build a Python data cleanup script",
+            "budget": "Contract",
+        }
+
+    def test_contract_listing_reaches_gemini_prefilter(self):
+        candidates, rejected = sniper.prefilter_jobs([self.base], set())
+        self.assertEqual([x["id"] for x in candidates], ["remote-1"])
+        self.assertEqual(rejected, [])
+
+    def test_permanent_role_still_fails_local_gate(self):
+        job = dict(self.base, title="Permanent full-time Python data analyst role")
+        candidates, rejected = sniper.prefilter_jobs([job], set())
+        self.assertEqual(candidates, [])
+        self.assertEqual(rejected, ["remote-1"])
+
+
 class DeliverablePackageTests(unittest.TestCase):
     def test_builds_zip_with_complete_files_and_readme(self):
         data, error = sniper.build_deliverable_zip(
