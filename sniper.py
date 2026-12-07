@@ -12,7 +12,9 @@ import re
 import time
 import ast
 import zipfile
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from email.utils import parsedate_to_datetime
+from urllib.parse import urlparse
 
 import feedparser
 import requests
@@ -40,6 +42,7 @@ SEEN_FILE = "seen_jobs.json"
 
 GITHUB_EVENT_NAME = os.getenv("GITHUB_EVENT_NAME", "").strip().lower()
 INPUT_TEST_MODE = os.getenv("INPUT_TEST_MODE", "false").strip().lower()
+RUN_MODE = os.getenv("INPUT_RUN_MODE", "legacy") if GITHUB_EVENT_NAME == "workflow_dispatch" else "legacy"
 TEST_MODE = (GITHUB_EVENT_NAME == "workflow_dispatch" and INPUT_TEST_MODE == "true")
 
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
@@ -148,6 +151,7 @@ SOURCE_POLL_INTERVALS = {
     "RemoteOK": 60,
     "We Work Remotely": 60,
     "Himalayas": 1440,
+    "Jobicy": 60,
 }
 
 
@@ -167,30 +171,143 @@ SOURCE_HEALTH = {}
 SOURCE_ERRORS = []
 
 
+SOURCE_RETRY_SECONDS = 0
+
+
 def poll_source(name: str, fetcher, state: dict) -> list:
+    global SOURCE_RETRY_SECONDS
     SOURCE_ERRORS.clear()
+    SOURCE_RETRY_SECONDS = 0
     interval = SOURCE_POLL_INTERVALS[name]
     now = datetime.now(timezone.utc)
-    if not TEST_MODE:
-        try:
-            last = datetime.fromisoformat(str(state.get(name, "")).replace("Z", "+00:00"))
-            age_minutes = (now - last).total_seconds() / 60
-            if age_minutes < interval:
-                print(f"[SOURCES] Skip {name}; last checked {age_minutes:.0f}m ago (interval {interval}m).")
-                SOURCE_HEALTH[name] = {"status": "skipped_interval", "count": 0}
-                return []
-        except (TypeError, ValueError):
-            pass
+    key = "_backoff_" + name
+    record = state.get(key, {})
+    if not isinstance(record, dict):
+        record = {}
+    try:
+        if now < datetime.fromisoformat(record.get("until", "")):
+            SOURCE_HEALTH[name] = {"status": "backoff", "count": 0}
+            return []
+    except (ValueError, TypeError):
+        pass
+    try:
+        last = datetime.fromisoformat(str(state.get(name, "")).replace("Z", "+00:00"))
+        if (now - last).total_seconds() < interval * 60:
+            SOURCE_HEALTH[name] = {"status": "skipped_interval", "count": 0}
+            return []
+    except (TypeError, ValueError):
+        pass
     try:
         jobs = fetcher() or []
-        state[name] = now.isoformat()
-        status = ("partial" if jobs else "degraded") if SOURCE_ERRORS else ("ok" if jobs else "empty")
-        SOURCE_HEALTH[name] = {"status": status, "count": len(jobs), "errors": list(SOURCE_ERRORS)}
-        return jobs
     except Exception as exc:
-        SOURCE_HEALTH[name] = {"status": "failed", "count": 0, "errors": [type(exc).__name__]}
-        print(f"[SOURCES] {name} poll failed: {type(exc).__name__}")
+        SOURCE_ERRORS.append(type(exc).__name__)
+        jobs = []
+    state[name] = now.isoformat()
+    if SOURCE_ERRORS:
+        failures = min(10, int(record.get("failures", 0)) + 1)
+        delay = max(interval * 60, min(86400, 900 * 2 ** failures), SOURCE_RETRY_SECONDS)
+        if any(e in ("HTTP 403", "HTTP 202") for e in SOURCE_ERRORS):
+            delay = max(delay, 86400)
+        state[key] = {"failures": failures, "until": (now + timedelta(seconds=delay)).isoformat()}
+    else:
+        state.pop(key, None)
+    status = ("partial" if jobs else "degraded") if SOURCE_ERRORS else ("ok" if jobs else "empty")
+    SOURCE_HEALTH[name] = {"status": status, "count": len(jobs), "errors": list(SOURCE_ERRORS)}
+    return jobs
+
+
+def public_json(url, params=None):
+    global SOURCE_RETRY_SECONDS
+    response = requests.get(url, params=params, timeout=10,
+                            headers={"User-Agent": "AHJ-Freelance-Sniper/2.0"})
+    if response.status_code != 200:
+        SOURCE_ERRORS.append(f"HTTP {response.status_code}")
+        hint = response.headers.get("Retry-After")
+        if hint:
+            try:
+                delay = float(hint)
+            except ValueError:
+                try:
+                    delay = (parsedate_to_datetime(hint) - datetime.now(timezone.utc)).total_seconds()
+                except (ValueError, TypeError):
+                    delay = 0
+            SOURCE_RETRY_SECONDS = max(SOURCE_RETRY_SECONDS, min(604800, max(0, delay)))
+        return None
+    return response.json()
+
+
+def fetch_jobicy_jobs():
+    data = public_json("https://jobicy.com/api/jobs", {"count": 50, "type": "contract"})
+    if not isinstance(data, dict) or not isinstance(data.get("jobs"), list):
+        if not SOURCE_ERRORS:
+            SOURCE_ERRORS.append("invalid_schema")
         return []
+    jobs = []
+    for row in data["jobs"]:
+        if not isinstance(row, dict):
+            continue
+        types = row.get("jobType", [])
+        if isinstance(types, str):
+            types = [types]
+        if not isinstance(types, list) or not any(str(t).lower() in ("contract", "freelance") for t in types):
+            continue
+        url = str(row.get("url", ""))
+        parsed = urlparse(url)
+        if parsed.scheme != "https" or parsed.hostname != "jobicy.com" or not row.get("id"):
+            continue
+        title = clean_html_text(str(row.get("jobTitle") or ""))
+        desc = clean_html_text(str(row.get("jobDescription") or ""))
+        if not title or not desc:
+            continue
+        jobs.append({"id": "jobicy-" + str(row["id"]), "platform": "Jobicy",
+                     "priority_tier": 3, "title": title, "url": url,
+                     "description": "Location: " + str(row.get("jobGeo") or "Unknown") + "\n" + desc,
+                     "budget": "Contract; verify compensation on Jobicy", "lang": "en"})
+    return jobs
+
+
+def fetch_hn_official_jobs():
+    base = "https://hacker-news.firebaseio.com/v0/"
+    profile = public_json(base + "user/whoishiring.json")
+    if not isinstance(profile, dict):
+        return []
+    thread = None
+    for item_id in profile.get("submitted", [])[:12]:
+        if not has_time_budget(25):
+            SOURCE_ERRORS.append("runtime_budget")
+            break
+        item = public_json(base + f"item/{item_id}.json")
+        if SOURCE_ERRORS:
+            break
+        if isinstance(item, dict) and item.get("by") == "whoishiring" and not item.get("dead") and not item.get("deleted") and "seeking freelancer" in str(item.get("title", "")).lower():
+            thread = item
+            break
+    if not thread:
+        if not SOURCE_ERRORS:
+            SOURCE_ERRORS.append("thread_not_found")
+        return []
+    if time.time() - thread.get("time", 0) > 35 * 86400:
+        SOURCE_ERRORS.append("stale_thread")
+        return []
+    jobs = []
+    for item_id in thread.get("kids", [])[:60]:
+        if not has_time_budget(25):
+            SOURCE_ERRORS.append("runtime_budget")
+            break
+        item = public_json(base + f"item/{item_id}.json")
+        if SOURCE_ERRORS:
+            break
+        if not isinstance(item, dict) or item.get("dead") or item.get("deleted") or item.get("parent") != thread.get("id"):
+            continue
+        desc = clean_html_text(str(item.get("text") or ""))
+        if not re.match(r"^SEEKING FREELANCER\b", desc, re.I):
+            continue
+        desc = re.sub(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", "[contact removed]", desc)
+        jobs.append({"id": "hn-official-" + str(item_id), "platform": "Hacker News",
+                     "priority_tier": 2, "title": desc[:120],
+                     "url": f"https://news.ycombinator.com/item?id={item_id}",
+                     "description": desc, "budget": "Freelance; see original post", "lang": "en"})
+    return jobs
 
 
 def save_source_poll_state(state: dict) -> None:
@@ -1214,6 +1331,19 @@ def process_candidates(client, heavy_models: list, candidates: list, scores: dic
 # ==============================================================================
 # 10. Main Orchestrator
 # ==============================================================================
+def discord_smoke_test():
+    data, error = build_deliverable_zip(
+        [{"filename": "test.txt", "content": "AHJ synthetic test; no client data."}],
+        "Synthetic transport check only. This archive contains no real client deliverable. Do not submit it.",
+        ["Archive construction", "Transport verification"])
+    if error:
+        return False
+    hook = DISCORD_WEBHOOK_GOLD or DISCORD_WEBHOOK_NORMAL
+    return post_discord(hook, {"content": "[TEST] AHJ Discord ZIP transport check; not a real opportunity.",
+                               "allowed_mentions": {"parse": []}},
+                        ("ahj-discord-test.zip", data))
+
+
 def main():
     mode_desc = "TEST_MODE=True (Manual Dispatch Only)" if TEST_MODE else "LIVE MODE (TEST_MODE=False enforced)"
     print("=" * 72)
@@ -1221,14 +1351,19 @@ def main():
     print(f"[EVENT] GITHUB_EVENT_NAME={GITHUB_EVENT_NAME or 'local'} | INPUT_TEST_MODE={INPUT_TEST_MODE}")
     print("=" * 72)
 
-    if not GEMINI_API_KEY:
+    if RUN_MODE == "discord_test":
+        if not discord_smoke_test():
+            sys.exit(1)
+        return
+    if RUN_MODE != "source_test" and not GEMINI_API_KEY:
         print("[ERROR] GEMINI_API_KEY secret is missing.")
         sys.exit(1)
-    if not (DISCORD_WEBHOOK_GOLD or DISCORD_WEBHOOK_NORMAL):
+    if RUN_MODE != "source_test" and not (DISCORD_WEBHOOK_GOLD or DISCORD_WEBHOOK_NORMAL):
         print("[ERROR] Discord webhook secrets are missing.")
         sys.exit(1)
 
-    load_gemini_usage()
+    if RUN_MODE != "source_test":
+        load_gemini_usage()
     print(f"[GEMINI] Daily usage: {GEMINI_CALLS_TODAY}/{MAX_GEMINI_CALLS_PER_DAY} calls (UTC).")
     seen_list = load_seen_ids()
     seen_set = set(seen_list)
@@ -1241,7 +1376,8 @@ def main():
         ("Khamsat", fetch_khamsat_requests),
         ("Nafezly", fetch_nafezly_jobs),
         ("Reddit", fetch_reddit_jobs),
-        ("Hacker News", fetch_hn_jobs),
+        ("Hacker News", fetch_hn_official_jobs),
+        ("Jobicy", fetch_jobicy_jobs),
         ("RemoteOK", fetch_remoteok_jobs),
         ("We Work Remotely", fetch_wwr_jobs),
         ("Himalayas", fetch_himalayas_contract_jobs),
@@ -1250,15 +1386,18 @@ def main():
     SOURCE_HEALTH.clear()
     for source_name, fetcher in source_fetchers:
         all_jobs.extend(poll_source(source_name, fetcher, source_state))
-    if not TEST_MODE:
-        save_source_poll_state(source_state)
-    print(f"[FETCH] Total listings collected from 8 public sources: {len(all_jobs)}")
+    save_source_poll_state(source_state)
+    print(f"[FETCH] Total listings collected from {len(source_fetchers)} public sources: {len(all_jobs)}")
 
     print("[SOURCE_HEALTH] " + json.dumps(SOURCE_HEALTH, ensure_ascii=False, sort_keys=True))
     diagnostics = {}
     candidates, rejected_ids = prefilter_jobs(all_jobs, seen_set, diagnostics)
     print("[FILTER_DIAGNOSTICS] " + json.dumps(diagnostics, sort_keys=True))
     print(f"[FILTER] Candidates ready for Gemini: {len(candidates)} | Rejected locally: {len(rejected_ids)}")
+
+    if RUN_MODE == "source_test":
+        print("[SOURCE_TEST] Finished without Gemini or Discord.")
+        return
 
     # Zero-Call Guard: exit cleanly with ZERO Gemini calls if no candidates
     if not candidates:
