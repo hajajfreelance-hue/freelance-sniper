@@ -35,3 +35,6 @@ Use Actions → AI Freelance Sniper → Run workflow → keep `test_mode=true`. 
 2. Review the generated proposal and ZIP contents.
 3. Run the deliverable in a safe test environment and check the client's acceptance criteria.
 4. Only then submit the proposal or send the final deliverable manually.
+
+## Recovery diagnostics
+Each run emits SOURCE_HEALTH and FILTER_DIAGNOSTICS JSON summaries. Local rejections are re-evaluated on future polls without Gemini cost; historical seen IDs are preserved because prior delivery and rejection cannot be distinguished safely. The seen ledger still records terminal AI rejections and confirmed deliveries. Source health describes observed fetch results, not guaranteed service availability. No live test is required for unit CI.
