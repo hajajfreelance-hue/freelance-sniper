@@ -13,6 +13,7 @@ on:
         options:
           - source_test
           - discord_test
+          - model_check
           - legacy
       test_mode:
         description: 'وضع التجربة (يفحص آخر 3 مشاريع فقط دون حفظ seen_jobs.json)'
@@ -59,6 +60,7 @@ jobs:
         run: python sniper.py
 
       - name: Persist Gemini usage and live seen-job state
+        if: always()
         env:
           INPUT_RUN_MODE: ${{ github.event.inputs.run_mode || 'legacy' }}
           INPUT_TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
@@ -66,7 +68,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if [[ "$INPUT_RUN_MODE" == "discord_test" ]]; then exit 0; fi
+          if [[ "$INPUT_RUN_MODE" == "discord_test" || "$INPUT_RUN_MODE" == "model_check" ]]; then exit 0; fi
           if [[ -f source_poll_state.json ]]; then git add source_poll_state.json; fi
           # Always persist Gemini calls, including manual TEST_MODE runs.
           if [[ "$INPUT_RUN_MODE" != "source_test" && -f gemini_usage.json ]]; then
@@ -75,6 +77,7 @@ jobs:
 
           # Only live runs persist seen job IDs; test runs must not consume leads.
           if [[ "$INPUT_RUN_MODE" != "source_test" && ( "$GITHUB_EVENT_NAME" != "workflow_dispatch" || "$INPUT_TEST_MODE" != "true" ) ]]; then
+            if [[ -f pending_jobs.json ]]; then git add pending_jobs.json; fi
             if [[ -f seen_jobs.json ]]; then
               git add seen_jobs.json
             fi
