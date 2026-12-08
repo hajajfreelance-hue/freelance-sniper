@@ -1,5 +1,7 @@
 {
+  "version": 2,
   "date": "2026-12-07",
-  "calls": 9,
-  "daily_limit": 20
+  "calls": 20,
+  "daily_limit": 20,
+  "models": {}
 }
