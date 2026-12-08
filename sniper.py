@@ -15,6 +15,7 @@ import zipfile
 from datetime import datetime, timezone, timedelta
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo
 
 import feedparser
 import requests
@@ -58,24 +59,20 @@ TIER_BADGES = {
 # ==============================================================================
 # 2. Gemini Dynamic Discovery, Priority Chains & DEAD_MODELS Memory
 # ==============================================================================
-EXCLUDED_MODEL_SUBSTRINGS = (
-    "embedding",
-    "imagen",
-    "veo",
-    "aqa",
-    "tts",
-    "audio",
-    "robotics",
-    "computer-use",
-    "learnlm",
-    "vision",
-    "bisociative",
-)
-
-LIGHT_PRIORITY = ["gemini-2.5-flash", "gemini-2.0-flash", "flash"]
-HEAVY_PRIORITY = ["gemini-2.5-flash", "gemini-2.0-flash", "flash"]
-
+# Exact candidate IDs derived from the owner's free-tier dashboard; runtime
+# discovery must confirm the ID and generateContent capability before any call.
+LIGHT_PRIORITY = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+HEAVY_PRIORITY = ["gemini-3.8-flash", "gemini-3.6-flash"]
+# Conservative internal limits below the observed provider limits.
+MODEL_LIMITS = {name: (10, 400) for name in LIGHT_PRIORITY}
+MODEL_LIMITS.update({name: (3, 15) for name in HEAVY_PRIORITY})
+QUOTA_ZONE = ZoneInfo("America/Los_Angeles")
+MODEL_STATE = {}
+VERIFIED_MODELS = set()
 DEAD_MODELS = set()
+PENDING_FILE = "pending_jobs.json"
+MAX_PENDING = 100
+PENDING_TTL = 48 * 3600
 
 # ==============================================================================
 # 3. Local Zero-Cost Filter Keywords (100% AI-Solvable Niches)
@@ -116,29 +113,90 @@ EXCLUDE_KEYWORDS = [
 
 
 
-def load_gemini_usage() -> None:
-    global GEMINI_CALLS_TODAY, GEMINI_USAGE_DATE
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    GEMINI_USAGE_DATE = today
+def quota_date(now=None):
+    return datetime.fromtimestamp(time.time() if now is None else now, QUOTA_ZONE).date().isoformat()
+
+
+def atomic_json(path, data):
+    temp = path + ".tmp"
+    with open(temp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=2)
+    os.replace(temp, path)
+
+
+def save_gemini_usage():
+    atomic_json(GEMINI_USAGE_FILE, {"version": 2, "date": GEMINI_USAGE_DATE,
+                "calls": GEMINI_CALLS_TODAY, "daily_limit": MAX_GEMINI_CALLS_PER_DAY,
+                "models": MODEL_STATE})
+
+
+def load_gemini_usage():
+    global GEMINI_CALLS_TODAY, GEMINI_USAGE_DATE, MODEL_STATE
+    GEMINI_USAGE_DATE = quota_date()
     GEMINI_CALLS_TODAY = 0
+    MODEL_STATE = {}
     try:
-        with open(GEMINI_USAGE_FILE, "r", encoding="utf-8") as fh:
+        with open(GEMINI_USAGE_FILE, encoding="utf-8") as fh:
             data = json.load(fh)
-        if data.get("date") == today:
-            GEMINI_CALLS_TODAY = max(0, int(data.get("calls", 0)))
+        if data.get("version") != 2:
+            # Old UTC ledger cannot establish per-model Pacific-day usage.
+            # Reserve the entire local allowance for the migration day.
+            GEMINI_CALLS_TODAY = MAX_GEMINI_CALLS_PER_DAY
+            save_gemini_usage()
+            return
+        MODEL_STATE = data["models"]
+        if not isinstance(MODEL_STATE, dict):
+            raise ValueError("invalid model ledger")
+        if data["date"] == GEMINI_USAGE_DATE:
+            GEMINI_CALLS_TODAY = int(data["calls"])
+        else:
+            for state in MODEL_STATE.values():
+                state["calls"] = 0
+        if GEMINI_CALLS_TODAY < 0:
+            raise ValueError("invalid counter")
     except FileNotFoundError:
         pass
-    except Exception as exc:
-        print(f"[GEMINI] Usage ledger unreadable; starting at zero: {exc}")
+    except Exception:
+        GEMINI_CALLS_TODAY = MAX_GEMINI_CALLS_PER_DAY
+        MODEL_STATE = {}
+        print("[GEMINI] Invalid usage ledger; fail closed.")
 
 
-def record_gemini_call() -> None:
-    global GEMINI_CALLS_TODAY
+def model_available(name, now):
+    if name not in VERIFIED_MODELS or name not in MODEL_LIMITS:
+        return False
+    state = MODEL_STATE.get(name, {})
+    rpm, rpd = MODEL_LIMITS[name]
+    recent = [t for t in state.get("recent", []) if now - t < 60]
+    return (state.get("calls", 0) < rpd and len(recent) < rpm
+            and now >= state.get("until", 0)
+            and (not recent or now - max(recent) >= 60 / rpm))
+
+
+def record_gemini_call(name, now):
+    global GEMINI_CALLS_TODAY, GEMINI_CALLS_THIS_RUN
+    state = MODEL_STATE.setdefault(name, {})
+    state["calls"] = state.get("calls", 0) + 1
+    state["recent"] = [t for t in state.get("recent", []) if now - t < 60] + [now]
     GEMINI_CALLS_TODAY += 1
-    payload = {"date": GEMINI_USAGE_DATE, "calls": GEMINI_CALLS_TODAY,
-               "daily_limit": MAX_GEMINI_CALLS_PER_DAY}
-    with open(GEMINI_USAGE_FILE, "w", encoding="utf-8") as fh:
-        json.dump(payload, fh, indent=2)
+    GEMINI_CALLS_THIS_RUN += 1
+    save_gemini_usage()
+
+
+def load_pending():
+    try:
+        with open(PENDING_FILE, encoding="utf-8") as fh:
+            records = json.load(fh)
+        return {k: v for k, v in records.items()
+                if time.time() - v["first_seen"] < PENDING_TTL}
+    except FileNotFoundError:
+        return {}
+    except Exception:
+        raise RuntimeError("Pending ledger unreadable; refusing to overwrite")
+
+
+def save_pending(records):
+    atomic_json(PENDING_FILE, records)
 
 
 SOURCE_POLL_FILE = "source_poll_state.json"
@@ -377,53 +435,20 @@ def save_seen_ids(seen_list: list) -> None:
 # ==============================================================================
 # 5. Dynamic Model Discovery & Tiered Gemini Caller
 # ==============================================================================
-def discover_models(client: genai.Client) -> tuple:
-    print("[GEMINI] Dynamically discovering eligible models via client.models.list()...")
-    eligible = []
+def discover_models(client):
+    VERIFIED_MODELS.clear()
     try:
         for model in client.models.list():
-            name = (getattr(model, "name", "") or "").replace("models/", "").strip()
-            if not name:
-                continue
-            low = name.lower()
-            if "gemini" not in low:
-                continue
-            if any(bad in low for bad in EXCLUDED_MODEL_SUBSTRINGS):
-                continue
-            if "flash" not in low or "pro" in low:
-                continue
-            actions = (
-                getattr(model, "supported_actions", None)
-                or getattr(model, "supported_generation_methods", None)
-                or []
-            )
-            if actions and not any("generatecontent" in str(a).lower() for a in actions):
-                continue
-            eligible.append(name)
+            name = (getattr(model, "name", "") or "").removeprefix("models/")
+            actions = (getattr(model, "supported_actions", None)
+                       or getattr(model, "supported_generation_methods", None) or [])
+            if name in MODEL_LIMITS and any(str(x).lower() == "generatecontent" for x in actions):
+                VERIFIED_MODELS.add(name)
     except Exception as exc:
-        print(f"[GEMINI] client.models.list() warning: {exc}")
-
-    def rank(priority_tokens: list) -> list:
-        ordered = []
-        used = set()
-        for token in priority_tokens:
-            matches = [m for m in eligible if token in m.lower() and m not in used]
-            matches.sort(key=lambda x: (len(x), x))
-            for m in matches:
-                ordered.append(m)
-                used.add(m)
-        for m in sorted(eligible):
-            if m not in used:
-                ordered.append(m)
-                used.add(m)
-        return ordered
-
-    light_models = rank(LIGHT_PRIORITY)
-    heavy_models = rank(HEAVY_PRIORITY)
-    print(f"[GEMINI] Eligible models found: {len(eligible)}")
-    print(f"[GEMINI] LIGHT top-5: {light_models[:5]}")
-    print(f"[GEMINI] HEAVY top-5: {heavy_models[:5]}")
-    return light_models, heavy_models
+        print(f"[GEMINI] Discovery failed: {type(exc).__name__}")
+        VERIFIED_MODELS.clear()
+    return ([n for n in LIGHT_PRIORITY if n in VERIFIED_MODELS],
+            [n for n in HEAVY_PRIORITY if n in VERIFIED_MODELS])
 
 
 def extract_json_robust(raw_text: str):
@@ -448,46 +473,53 @@ def extract_json_robust(raw_text: str):
     return None
 
 
-def call_gemini_json(client: genai.Client, models: list, tier_label: str, prompt: str):
-    global GEMINI_CALLS_THIS_RUN
-    if not models:
-        print(f"[GEMINI] No Flash models available for {tier_label}.")
-        return None, None
-    for model_name in models:
-        if not has_time_budget(20.0):
+def call_gemini_json(client, models, tier_label, prompt):
+    for name in models:
+        now = time.time()
+        # Stop at a day boundary; next run reloads the ledger.
+        if quota_date(now) != GEMINI_USAGE_DATE:
             return None, None
-        if GEMINI_CALLS_THIS_RUN >= MAX_GEMINI_CALLS_PER_RUN:
-            print(f"[GEMINI] Per-run call cap ({MAX_GEMINI_CALLS_PER_RUN}) reached.")
+        if (not has_time_budget(30) or GEMINI_CALLS_THIS_RUN >= MAX_GEMINI_CALLS_PER_RUN
+                or GEMINI_CALLS_TODAY >= MAX_GEMINI_CALLS_PER_DAY):
             return None, None
-        if GEMINI_CALLS_TODAY >= MAX_GEMINI_CALLS_PER_DAY:
-            print(f"[GEMINI] Daily call cap ({MAX_GEMINI_CALLS_PER_DAY}) reached; waiting for UTC reset.")
+        if not model_available(name, now):
+            continue
+        # Reserve and persist before network use; failed attempts count too.
+        record_gemini_call(name, now)
+        try:
+            response = client.models.generate_content(model=name, contents=prompt)
+            parsed = extract_json_robust(getattr(response, "text", "") or "")
+            if parsed is not None:
+                print(f"[GEMINI] OK {tier_label}: {name}")
+                return parsed, name
+            print(f"[GEMINI] Invalid JSON: {name}")
             return None, None
-        for attempt in range(2):
-            try:
-                GEMINI_CALLS_THIS_RUN += 1
-                record_gemini_call()
-                response = client.models.generate_content(model=model_name, contents=prompt)
-                parsed = extract_json_robust(getattr(response, "text", "") or "")
-                if parsed is not None:
-                    print(f"[GEMINI] OK ({tier_label}) -> {model_name}; calls={GEMINI_CALLS_THIS_RUN}")
-                    return parsed, model_name
-                print(f"[GEMINI] Invalid JSON from {model_name}; stopping fallback.")
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            status = str(getattr(exc, "status", "")).upper()
+            err = str(exc).lower()
+            delay = 900
+            if code == 404 or "not found" in err or "404" in err:
+                delay = 86400
+            elif code == 429 or "429" in err or "resource_exhausted" in err or "quota" in err:
+                # Unknown quota scope: do not fan out to other models this run.
+                delay = 3600
+                if "perday" in err or "per day" in err or "daily" in err:
+                    tomorrow = datetime.fromtimestamp(now, QUOTA_ZONE).date() + timedelta(days=1)
+                    delay = max(delay, datetime.combine(tomorrow, datetime.min.time(), QUOTA_ZONE).timestamp() - now)
+                MODEL_STATE[name]["until"] = now + delay
+                save_gemini_usage()
+                print(f"[GEMINI] {name}: quota/rate limit; cooldown {int(delay)}s")
                 return None, None
-            except Exception as exc:
-                err = str(exc).lower()
-                if "404" in err or "not found" in err:
-                    print(f"[GEMINI] Model unavailable: {model_name}.")
-                    break
-                if "429" in err or "resource_exhausted" in err or "quota" in err:
-                    print("[GEMINI] Quota/rate limit reached; stopping Gemini calls for this run.")
-                    return None, None
-                if ("503" in err or "unavailable" in err or "overloaded" in err) and attempt == 0:
-                    print("[GEMINI] Temporary overload; one retry.")
-                    time.sleep(3)
-                    continue
-                print(f"[GEMINI] Error on {model_name}: {exc}")
-                break
-    print(f"[GEMINI] No usable Flash model for {tier_label}.")
+            elif code in (401, 403) or "permission_denied" in err:
+                delay = 86400
+                MODEL_STATE[name]["until"] = now + delay
+                save_gemini_usage()
+                print(f"[GEMINI] {name}: authorization failure")
+                return None, None
+            MODEL_STATE[name]["until"] = now + delay
+            save_gemini_usage()
+            print(f"[GEMINI] {name}: {type(exc).__name__}, code={code if isinstance(code, int) else 'unknown'}; cooldown {delay}s")
     return None, None
 
 
@@ -1364,7 +1396,7 @@ def main():
 
     if RUN_MODE != "source_test":
         load_gemini_usage()
-    print(f"[GEMINI] Daily usage: {GEMINI_CALLS_TODAY}/{MAX_GEMINI_CALLS_PER_DAY} calls (UTC).")
+    print(f"[GEMINI] Daily usage: {GEMINI_CALLS_TODAY}/{MAX_GEMINI_CALLS_PER_DAY} calls (Pacific time).")
     seen_list = load_seen_ids()
     seen_set = set(seen_list)
     print(f"[STATE] Loaded {len(seen_set)} seen IDs.")
@@ -1391,7 +1423,21 @@ def main():
 
     print("[SOURCE_HEALTH] " + json.dumps(SOURCE_HEALTH, ensure_ascii=False, sort_keys=True))
     diagnostics = {}
-    candidates, rejected_ids = prefilter_jobs(all_jobs, seen_set, diagnostics)
+    pending = {}
+    if not TEST_MODE and RUN_MODE != "source_test":
+        pending = load_pending()
+        pending = {k: v for k, v in pending.items() if k not in seen_set}
+        # Queue only locally eligible jobs; do not persist descriptions to the
+        # public repository. Store identifiers and timestamps only.
+        candidates, rejected_ids = prefilter_jobs(all_jobs, seen_set, diagnostics)
+        now = time.time()
+        for job in candidates:
+            pending.setdefault(job["id"], {"first_seen": now})
+        pending = dict(list(pending.items())[:MAX_PENDING])
+        save_pending(pending)
+        candidates.sort(key=lambda j: pending.get(j["id"], {}).get("first_seen", now))
+    else:
+        candidates, rejected_ids = prefilter_jobs(all_jobs, seen_set, diagnostics)
     print("[FILTER_DIAGNOSTICS] " + json.dumps(diagnostics, sort_keys=True))
     print(f"[FILTER] Candidates ready for Gemini: {len(candidates)} | Rejected locally: {len(rejected_ids)}")
 
@@ -1424,6 +1470,7 @@ def main():
     else:
         seen_list.extend(processed_ids)
         save_seen_ids(seen_list)
+        save_pending({k: v for k, v in pending.items() if k not in processed_ids})
 
     elapsed = time.monotonic() - START_MONO
     print(f"[DONE] Sent {alerts_sent} alert(s) in {elapsed:.1f}s | DEAD_MODELS={sorted(DEAD_MODELS)}")

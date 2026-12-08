@@ -59,6 +59,7 @@ jobs:
         run: python sniper.py
 
       - name: Persist Gemini usage and live seen-job state
+        if: always()
         env:
           INPUT_RUN_MODE: ${{ github.event.inputs.run_mode || 'legacy' }}
           INPUT_TEST_MODE: ${{ github.event.inputs.test_mode || 'false' }}
@@ -75,6 +76,7 @@ jobs:
 
           # Only live runs persist seen job IDs; test runs must not consume leads.
           if [[ "$INPUT_RUN_MODE" != "source_test" && ( "$GITHUB_EVENT_NAME" != "workflow_dispatch" || "$INPUT_TEST_MODE" != "true" ) ]]; then
+            if [[ -f pending_jobs.json ]]; then git add pending_jobs.json; fi
             if [[ -f seen_jobs.json ]]; then
               git add seen_jobs.json
             fi
