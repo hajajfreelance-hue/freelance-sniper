@@ -165,6 +165,8 @@ def load_gemini_usage():
 def model_available(name, now):
     if name not in VERIFIED_MODELS or name not in MODEL_LIMITS:
         return False
+    if now < MODEL_STATE.get("_global", {}).get("until", 0):
+        return False
     state = MODEL_STATE.get(name, {})
     rpm, rpd = MODEL_LIMITS[name]
     recent = [t for t in state.get("recent", []) if now - t < 60]
@@ -474,6 +476,8 @@ def extract_json_robust(raw_text: str):
 
 
 def call_gemini_json(client, models, tier_label, prompt):
+    if not models:
+        return None, None
     for name in models:
         now = time.time()
         # Stop at a day boundary; next run reloads the ledger.
@@ -508,12 +512,14 @@ def call_gemini_json(client, models, tier_label, prompt):
                     tomorrow = datetime.fromtimestamp(now, QUOTA_ZONE).date() + timedelta(days=1)
                     delay = max(delay, datetime.combine(tomorrow, datetime.min.time(), QUOTA_ZONE).timestamp() - now)
                 MODEL_STATE[name]["until"] = now + delay
+                MODEL_STATE["_global"] = {"until": now + delay}
                 save_gemini_usage()
                 print(f"[GEMINI] {name}: quota/rate limit; cooldown {int(delay)}s")
                 return None, None
             elif code in (401, 403) or "permission_denied" in err:
                 delay = 86400
                 MODEL_STATE[name]["until"] = now + delay
+                MODEL_STATE["_global"] = {"until": now + delay}
                 save_gemini_usage()
                 print(f"[GEMINI] {name}: authorization failure")
                 return None, None
@@ -1075,6 +1081,10 @@ Jobs:
         for item in parsed:
             if not isinstance(item, dict) or not item.get("id"):
                 continue
+            if str(item["id"]) not in {str(j["id"]) for j in candidates}:
+                continue
+            if type(item.get("eligible")) is not bool or any(type(item.get(k)) is not bool for k in ("all_inputs_present", "one_off_project", "deliverable_can_be_created_now", "external_dependencies")) or not isinstance(item.get("blockers"), list):
+                continue
             try:
                 score = int(item.get("score", 0))
             except (TypeError, ValueError):
@@ -1383,6 +1393,14 @@ def main():
     print(f"[EVENT] GITHUB_EVENT_NAME={GITHUB_EVENT_NAME or 'local'} | INPUT_TEST_MODE={INPUT_TEST_MODE}")
     print("=" * 72)
 
+    if RUN_MODE == "model_check":
+        if not GEMINI_API_KEY:
+            sys.exit(1)
+        light, heavy = discover_models(genai.Client(api_key=GEMINI_API_KEY))
+        print("[MODEL_CHECK] " + json.dumps({"scoring": light, "generation": heavy}))
+        if not light or not heavy:
+            sys.exit(1)
+        return
     if RUN_MODE == "discord_test":
         if not discord_smoke_test():
             sys.exit(1)
@@ -1454,7 +1472,7 @@ def main():
     # Lazy Gemini Client & Dynamic Model Discovery
     client = genai.Client(api_key=GEMINI_API_KEY)
     light_models, heavy_models = discover_models(client)
-    if not light_models and not heavy_models:
+    if not light_models or not heavy_models:
         print("[ERROR] No eligible Gemini models discovered.")
         sys.exit(1)
 

@@ -13,6 +13,7 @@ on:
         options:
           - source_test
           - discord_test
+          - model_check
           - legacy
       test_mode:
         description: 'وضع التجربة (يفحص آخر 3 مشاريع فقط دون حفظ seen_jobs.json)'
@@ -67,7 +68,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-          if [[ "$INPUT_RUN_MODE" == "discord_test" ]]; then exit 0; fi
+          if [[ "$INPUT_RUN_MODE" == "discord_test" || "$INPUT_RUN_MODE" == "model_check" ]]; then exit 0; fi
           if [[ -f source_poll_state.json ]]; then git add source_poll_state.json; fi
           # Always persist Gemini calls, including manual TEST_MODE runs.
           if [[ "$INPUT_RUN_MODE" != "source_test" && -f gemini_usage.json ]]; then
