@@ -1,20 +1,20 @@
 {
   "version": 2,
   "date": "2026-12-10",
-  "calls": 3,
+  "calls": 5,
   "daily_limit": 20,
   "models": {
     "gemini-3.5-flash-lite": {
-      "calls": 2,
+      "calls": 3,
       "recent": [
-        1796915552.4079256
+        1796927478.737385
       ],
-      "until": 1796909147.768895
+      "until": 1796928378.737385
     },
     "gemini-3.1-flash-lite": {
-      "calls": 1,
+      "calls": 2,
       "recent": [
-        1796908249.1009
+        1796927479.8033543
       ],
       "until": 1796909149.1009
     }
